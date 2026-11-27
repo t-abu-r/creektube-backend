@@ -1,3 +1,5 @@
+import uuid
+
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.contrib.auth.models import User
@@ -10,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 
 from media.models import Creek
 
-from .models import SenderModel, ReceiverModel, ChatModel, GroupChat
+from .models import SenderModel, ReceiverModel, ChatModel, ChatKeyModel, GroupChat
 from .serializers import (
     GroupChatMessageSerializer,
     UserSerializer,
@@ -29,6 +31,29 @@ def _connected_users_ids(user):
         .values_list('author_id', flat=True)
     )
     return my_creeked_ids & creeked_me_ids
+
+
+def _conversation_update(viewer, other, chat, incoming, sender_username):
+    me_sender, _ = SenderModel.objects.get_or_create(user=viewer)
+    me_receiver, _ = ReceiverModel.objects.get_or_create(user=viewer)
+    other_sender, _ = SenderModel.objects.get_or_create(user=other)
+    unread = ChatModel.objects.filter(
+        sender=other_sender, receiver=me_receiver, is_read=False,
+    ).count()
+    return {
+        "type": "conversation_update",
+        "incoming": incoming,
+        "conversation": {
+            "id": other.id,
+            "username": other.username,
+            "avatar": _user_avatar(other),
+            "last_message": chat.text,
+            "last_message_at": chat.log.isoformat(),
+            "last_sender_username": sender_username,
+            "unread": unread > 0,
+            "unread_count": unread,
+        },
+    }
 
 
 def _group_summary(group):
@@ -170,6 +195,106 @@ class ConversationsView(APIView):
         )
 
         return Response(conversations)
+
+
+class SendMessageView(APIView):
+    """Send a direct message to a connected Kreektube friend."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user_id = _parse_user_id(request.data.get("user_id"))
+        text = str(request.data.get("message") or "").strip()
+        if not user_id or not text:
+            return Response(
+                {"error": "user_id and message are required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if user_id == request.user.id:
+            return Response(
+                {"error": "You cannot message yourself"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        recipient = User.objects.filter(
+            pk=user_id, is_active=True,
+        ).exclude(username="youtube_system").first()
+        if not recipient:
+            return Response(
+                {"error": "User not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if user_id not in _connected_users_ids(request.user):
+            return Response(
+                {"error": "You can only send to your connected Kreektube friends"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        me_sender, _ = SenderModel.objects.get_or_create(user=request.user)
+        other_receiver, _ = ReceiverModel.objects.get_or_create(user=recipient)
+        chat = ChatModel.objects.create(
+            sender=me_sender, receiver=other_receiver, text=text,
+        )
+
+        chatmodel_data = {
+            "id": chat.id,
+            "sender_username": request.user.get_username(),
+            "receiver_username": recipient.get_username(),
+            "text": chat.text,
+            "log": f"{chat.log.date()} - {str(chat.log.time())[:8]}",
+            "timestamp": chat.log.isoformat(),
+        }
+        message_id = uuid.uuid4().hex
+
+        try:
+            layer = get_channel_layer()
+            if layer is not None:
+                usernames = sorted([
+                    request.user.get_username(),
+                    recipient.get_username(),
+                ])
+                chatkey, _ = ChatKeyModel.objects.get_or_create(
+                    pair_key=ChatKeyModel.make_pair_key(usernames),
+                    defaults={"usernames": usernames},
+                )
+                async_to_sync(layer.group_send)(
+                    f"direct_chat_room_{chatkey.key}",
+                    {
+                        "type": "send.message",
+                        "chatmodel": chatmodel_data,
+                        "message_id": message_id,
+                    },
+                )
+                for viewer, other, incoming in (
+                    (request.user, recipient, False),
+                    (recipient, request.user, True),
+                ):
+                    async_to_sync(layer.group_send)(
+                        f"user_{viewer.id}",
+                        {
+                            "type": "notify.user",
+                            "event": _conversation_update(
+                                viewer,
+                                other,
+                                chat,
+                                incoming,
+                                request.user.get_username(),
+                            ),
+                        },
+                    )
+        except Exception:
+            pass
+
+        return Response(
+            {
+                "id": chat.id,
+                "text": chat.text,
+                "timestamp": chat.log.isoformat(),
+                "other_user": {
+                    "id": recipient.id,
+                    "username": recipient.username,
+                },
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class ChatHistoryView(APIView):
