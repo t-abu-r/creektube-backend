@@ -48,6 +48,11 @@ class JWTAuthMiddleware:
         self.inner = inner
 
     async def __call__(self, scope, receive, send):
+        path = scope.get("path") or ""
+        if path and not path.startswith("/"):
+            scope["path"] = f"/{path}"
+        scope.pop("path_remaining", None)
+
         query_string = scope.get("query_string", b"").decode()
         params = parse_qs(query_string)
         token = (params.get("token") or [None])[0]
