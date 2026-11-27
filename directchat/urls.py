@@ -8,6 +8,7 @@ urlpatterns = [
     # API endpoints for Next.js
     path('api/users/', views.UserListView.as_view(), name='api-user-list'),
     path('api/conversations/', views.ConversationsView.as_view(), name='api-conversations'),
+    path('api/send/', views.SendMessageView.as_view(), name='api-send'),
     path('api/chat/send/', views.SendMessageView.as_view(), name='api-chat-send'),
     path('api/chat/<int:user2_pk>/history/', views.ChatHistoryView.as_view(), name='api-chat-history'),
     path('api/groups/', views.GroupListView.as_view(), name='api-group-list'),
