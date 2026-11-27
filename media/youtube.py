@@ -10,6 +10,7 @@ existing Kreektube behavior is unchanged even when no YouTube API key is
 configured.
 """
 
+import hashlib
 import json
 import logging
 import re
@@ -198,6 +199,11 @@ def _shared_cache():
         return None
 
 
+def _shared_cache_key(key):
+    serialized = json.dumps(key, default=str, sort_keys=True)
+    return "yt:" + hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 def _cache_get(key):
     entry = _cache.get(key)
     if entry and time.monotonic() - entry["ts"] <= entry["ttl"]:
@@ -205,7 +211,7 @@ def _cache_get(key):
     shared = _shared_cache()
     if shared is not None:
         try:
-            value = shared.get(json.dumps(key, default=str))
+            value = shared.get(_shared_cache_key(key))
             if value is not None:
                 _cache[key] = {"ts": time.monotonic(), "value": value, "ttl": FEED_CACHE_TTL_SECONDS}
                 return value
@@ -219,7 +225,7 @@ def _cache_set(key, value, ttl=FEED_CACHE_TTL_SECONDS):
     shared = _shared_cache()
     if shared is not None:
         try:
-            shared.set(json.dumps(key, default=str), value, timeout=ttl)
+            shared.set(_shared_cache_key(key), value, timeout=ttl)
         except Exception:
             pass
 
