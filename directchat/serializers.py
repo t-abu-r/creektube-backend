@@ -1,6 +1,6 @@
 from django.contrib.auth.models import User
 from rest_framework import serializers
-from .models import ChatModel, SenderModel, ReceiverModel, ChatKeyModel
+from .models import ChatModel, SenderModel, ReceiverModel, GroupChatMessage
 
 
 def _user_avatar(user):
@@ -53,3 +53,12 @@ class ChatHistorySerializer(serializers.Serializer):
     """Serializer for chat history between two users."""
     other_user = UserSerializer(read_only=True)
     messages = ChatModelSerializer(many=True, read_only=True)
+
+class GroupChatMessageSerializer(serializers.ModelSerializer):
+    """Serializer for group chat messages."""
+    sender_username = serializers.CharField(source='sender.username', read_only=True)
+
+    class Meta:
+        model = GroupChatMessage
+        fields = ['id', 'sender_username', 'text', 'timestamp']
+        read_only_fields = ['id', 'sender_username', 'timestamp']

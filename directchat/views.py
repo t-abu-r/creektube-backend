@@ -1,4 +1,7 @@
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.db.models import Count, Q
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -7,8 +10,12 @@ from rest_framework.permissions import IsAuthenticated
 
 from media.models import Creek
 
-from .models import SenderModel, ReceiverModel, ChatModel
-from .serializers import UserSerializer, _user_avatar
+from .models import SenderModel, ReceiverModel, ChatModel, GroupChat
+from .serializers import (
+    GroupChatMessageSerializer,
+    UserSerializer,
+    _user_avatar,
+)
 
 
 def _connected_users_ids(user):
@@ -22,6 +29,60 @@ def _connected_users_ids(user):
         .values_list('author_id', flat=True)
     )
     return my_creeked_ids & creeked_me_ids
+
+
+def _group_summary(group):
+    """Shape used by both the REST API and websocket group updates."""
+    members = list(group.members.all())
+    last = group.messages.select_related("sender").order_by("-timestamp", "-id").first()
+    return {
+        "id": group.id,
+        "name": group.name,
+        "created_by": group.created_by.username if group.created_by_id else None,
+        "created_at": group.created_at.isoformat() if group.created_at else None,
+        "member_count": len(members),
+        "members": [
+            {
+                "id": user.id,
+                "username": user.username,
+                "avatar": _user_avatar(user),
+            }
+            for user in members
+        ],
+        "last_message": last.text if last else None,
+        "last_message_at": last.timestamp.isoformat() if last else None,
+        "last_sender_username": last.sender.username if last else None,
+        "unread": False,
+        "unread_count": 0,
+    }
+
+
+def _broadcast_group(group, event_type="group_update"):
+    """Push a refreshed group summary to every member's chat-dock socket."""
+    try:
+        layer = get_channel_layer()
+        if layer is None:
+            return
+        event = {
+            "type": "notify.user",
+            "event": {"type": event_type, "group": _group_summary(group)},
+        }
+        for user_id in group.members.values_list("id", flat=True):
+            async_to_sync(layer.group_send)(f"user_{user_id}", event)
+    except Exception:
+        # Group messaging must still work when no channel layer is reachable.
+        pass
+
+
+def _get_user_group(user, group_pk):
+    return GroupChat.objects.filter(pk=group_pk, members=user).distinct().first()
+
+
+def _parse_user_id(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class UserListView(APIView):
@@ -167,3 +228,166 @@ class ChatHistoryView(APIView):
             },
             "messages": messages
         })
+
+
+class GroupListView(APIView):
+    """List the current user's groups and create new ones."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        groups = GroupChat.objects.filter(members=request.user).distinct()
+        summaries = [_group_summary(group) for group in groups]
+        summaries.sort(key=lambda g: g["last_message_at"] or g.get("created_at") or "", reverse=True)
+        return Response(summaries)
+
+    def post(self, request):
+        name = str(request.data.get("name") or "").strip()
+        if not name:
+            return Response({"error": "Group name is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        raw_ids = request.data.get("member_ids") or []
+        if not isinstance(raw_ids, list):
+            return Response(
+                {"error": "member_ids must be a list of user ids."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        member_ids = set()
+        for value in raw_ids:
+            parsed = _parse_user_id(value)
+            if parsed is None:
+                return Response(
+                    {"error": "Invalid user id in member_ids."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            member_ids.add(parsed)
+        member_ids.discard(request.user.id)
+
+        if not member_ids:
+            return Response(
+                {"error": "Add at least one other person to start a group."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        connected_ids = _connected_users_ids(request.user)
+        invalid = member_ids - connected_ids
+        if invalid:
+            return Response(
+                {"error": "Only people you are connected with can be added to a group."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            group = GroupChat.objects.create(name=name[:255], created_by=request.user)
+            group.members.add(request.user, *User.objects.filter(id__in=member_ids))
+            summary = _group_summary(group)
+
+        _broadcast_group(group)
+        return Response(summary, status=status.HTTP_201_CREATED)
+
+
+class GroupDetailView(APIView):
+    """Group info, recent history, rename, and leave."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, group_pk):
+        group = _get_user_group(request.user, group_pk)
+        if not group:
+            return Response({"error": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        payload = _group_summary(group)
+        messages = list(
+            group.messages.select_related("sender").order_by("-timestamp", "-id")[:100]
+        )
+        messages.reverse()
+        payload["messages"] = GroupChatMessageSerializer(messages, many=True).data
+        return Response(payload)
+
+    def patch(self, request, group_pk):
+        group = _get_user_group(request.user, group_pk)
+        if not group:
+            return Response({"error": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
+        if group.created_by_id != request.user.id:
+            return Response(
+                {"error": "Only the group creator can rename it."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        name = str(request.data.get("name") or "").strip()
+        if not name:
+            return Response({"error": "Group name is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        group.name = name[:255]
+        group.save(update_fields=["name"])
+        _broadcast_group(group)
+        return Response(_group_summary(group))
+
+    def delete(self, request, group_pk):
+        group = _get_user_group(request.user, group_pk)
+        if not group:
+            return Response({"error": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        remaining = list(group.members.exclude(id=request.user.id))
+        with transaction.atomic():
+            if not remaining:
+                group.delete()
+                return Response({"detail": "Group deleted."})
+            group.members.remove(request.user)
+            if group.created_by_id == request.user.id:
+                group.created_by = remaining[0]
+                group.save(update_fields=["created_by"])
+
+        _broadcast_group(group)
+        return Response({"detail": "Left group."})
+
+
+class GroupMembersView(APIView):
+    """Add or remove group members."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, group_pk):
+        group = _get_user_group(request.user, group_pk)
+        if not group:
+            return Response({"error": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        user_id = _parse_user_id(request.data.get("user_id"))
+        if user_id is None:
+            return Response({"error": "user_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if user_id == request.user.id or group.members.filter(id=user_id).exists():
+            return Response({"error": "That person is already in the group."}, status=status.HTTP_400_BAD_REQUEST)
+        if user_id not in _connected_users_ids(request.user):
+            return Response(
+                {"error": "Only people you are connected with can be added."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        group.members.add(user_id)
+        _broadcast_group(group)
+        return Response(_group_summary(group), status=status.HTTP_201_CREATED)
+
+    def delete(self, request, group_pk):
+        group = _get_user_group(request.user, group_pk)
+        if not group:
+            return Response({"error": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        user_id = _parse_user_id(request.data.get("user_id") or request.query_params.get("user_id"))
+        if user_id is None or not group.members.filter(id=user_id).exists():
+            return Response({"error": "That person is not in the group."}, status=status.HTTP_400_BAD_REQUEST)
+        if user_id != request.user.id and group.created_by_id != request.user.id:
+            return Response(
+                {"error": "Only the group creator can remove other members."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if group.members.count() <= 1:
+            return Response({"error": "A group needs at least one member."}, status=status.HTTP_400_BAD_REQUEST)
+
+        group.members.remove(user_id)
+        if group.created_by_id == user_id:
+            group.created_by = group.members.first()
+            group.save(update_fields=["created_by"])
+        _broadcast_group(group)
+        return Response(_group_summary(group))
+

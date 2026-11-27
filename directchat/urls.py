@@ -9,4 +9,7 @@ urlpatterns = [
     path('api/users/', views.UserListView.as_view(), name='api-user-list'),
     path('api/conversations/', views.ConversationsView.as_view(), name='api-conversations'),
     path('api/chat/<int:user2_pk>/history/', views.ChatHistoryView.as_view(), name='api-chat-history'),
+    path('api/groups/', views.GroupListView.as_view(), name='api-group-list'),
+    path('api/groups/<int:group_pk>/', views.GroupDetailView.as_view(), name='api-group-detail'),
+    path('api/groups/<int:group_pk>/members/', views.GroupMembersView.as_view(), name='api-group-members'),
 ]

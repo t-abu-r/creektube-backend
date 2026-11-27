@@ -89,9 +89,22 @@ class OnlineUser(models.Model):
 
 
 class GroupChat(models.Model):
+    """A chat room with two or more members."""
 
     name = models.CharField(max_length=255)
     members = models.ManyToManyField(User, related_name='group_chats')
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_group_chats',
+    )
+    created_at = models.DateTimeField(default=now)
+
+    def __str__(self):
+        return self.name
+
 
 class GroupChatMessage(models.Model):
     group_chat = models.ForeignKey(GroupChat, on_delete=models.CASCADE, related_name='messages')
@@ -100,4 +113,4 @@ class GroupChatMessage(models.Model):
     timestamp = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
-        return f"{self.sender.username}: {self.text[:20]}... sent to {self.group_chat.name} at {self.timestamp}"
+        return f"{self.sender.username}: {self.text[:20]} in {self.group_chat.name}"

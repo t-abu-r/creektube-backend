@@ -361,3 +361,182 @@ class DirectChatDockConsumer(AsyncWebsocketConsumer):
             {"other_user_id": row["sender__user_id"], "unread_count": row["unread_count"]}
             for row in unread_qs
         ]
+
+
+class GroupChatConsumer(AsyncWebsocketConsumer):
+    """Live group messaging. Membership is checked on connect and on send."""
+
+    PING_INTERVAL = 25
+    PONG_TIMEOUT = 10
+    MAX_MESSAGE_LENGTH = 5000
+
+    async def connect(self):
+        user = self.scope.get("user")
+        if not user or not user.is_authenticated:
+            await self.close(code=403)
+            return
+
+        group_pk = self.scope['url_route']['kwargs']['group_pk']
+        group = await self.get_group(user, group_pk)
+        if not group:
+            await self.close(code=404)
+            return
+
+        self.user = user
+        self.group = group
+        self.group_pk = group.pk
+        self.room_name = f'group_chat_room_{self.group_pk}'
+
+        await self.channel_layer.group_add(self.room_name, self.channel_name)
+        await self.accept()
+
+        self._pong_pending = False
+        self._ping_task = None
+        try:
+            self._ping_task = asyncio.ensure_future(self._ping_loop())
+        except Exception:
+            logger.exception("Failed to start ping loop for group=%s", self.group_pk)
+
+        logger.info("WS group connect user=%s group=%s", user.id, self.group_pk)
+
+    async def disconnect(self, close_code):
+        if getattr(self, '_ping_task', None):
+            self._ping_task.cancel()
+            try:
+                await self._ping_task
+            except asyncio.CancelledError:
+                pass
+
+        if hasattr(self, 'room_name'):
+            try:
+                await self.channel_layer.group_discard(
+                    self.room_name,
+                    self.channel_name
+                )
+            except Exception:
+                logger.exception("Failed to leave group room=%s user=%s",
+                                 self.room_name,
+                                 getattr(self, 'user', '?'))
+
+        logger.info("WS group disconnect user=%s room=%s code=%s",
+                    getattr(self, 'user', '?'),
+                    getattr(self, 'room_name', '?'),
+                    close_code)
+
+    async def _ping_loop(self):
+        try:
+            while True:
+                await asyncio.sleep(self.PING_INTERVAL)
+                self._pong_pending = True
+                try:
+                    await self.send(text_data=json.dumps({
+                        "type": "ping",
+                        "ts": uuid.uuid4().hex,
+                    }))
+                except Exception:
+                    await self.close(code=4000)
+                    return
+                await asyncio.sleep(self.PONG_TIMEOUT)
+                if self._pong_pending:
+                    logger.warning("Pong timeout for group=%s user=%s, closing",
+                                   self.group_pk, self.user.id)
+                    await self.close(code=4000)
+                    return
+        except asyncio.CancelledError:
+            return
+
+    async def receive(self, text_data):
+        try:
+            data = json.loads(text_data)
+        except (json.JSONDecodeError, TypeError):
+            return
+
+        if data.get("type") == "pong":
+            self._pong_pending = False
+            return
+
+        if not await self.is_member():
+            await self.close(code=403)
+            return
+
+        if data.get("type") == "fetch_missed":
+            last_id = data.get("last_message_id")
+            if last_id is not None:
+                missed = await self.get_messages_after(last_id)
+                for msg in missed:
+                    await self.send(text_data=json.dumps({
+                        "type": "missed_group_message",
+                        "groupmodel": msg,
+                        "message_id": uuid.uuid4().hex,
+                    }))
+            return
+
+        text = str(data.get("message") or "").strip()
+        if not text or len(text) > self.MAX_MESSAGE_LENGTH:
+            return
+
+        message = await self.create_message(self.user, text)
+        groupmodel = {
+            'id': message.id,
+            'group_chat': self.group_pk,
+            'sender_username': self.user.username,
+            'text': message.text,
+            'timestamp': message.timestamp.isoformat(),
+        }
+        message_id = uuid.uuid4().hex
+        await self.channel_layer.group_send(
+            self.room_name,
+            {
+                'type': 'send.group_message',
+                'groupmodel': groupmodel,
+                'message_id': message_id,
+            },
+        )
+
+        # Refresh every member's sidebar preview without making them refetch.
+        from .views import _broadcast_group
+        await database_sync_to_async(_broadcast_group)(self.group)
+
+    async def send_group_message(self, event):
+        await self.send(text_data=json.dumps({
+            'type': 'group_message',
+            'groupmodel': event['groupmodel'],
+            'message_id': event.get('message_id', uuid.uuid4().hex),
+        }))
+
+    @database_sync_to_async
+    def get_group(self, user, group_pk):
+        return GroupChat.objects.filter(pk=group_pk, members=user).distinct().first()
+
+    @database_sync_to_async
+    def is_member(self):
+        return self.group.members.filter(pk=self.user.pk).exists()
+
+    @database_sync_to_async
+    def create_message(self, user, text):
+        return GroupChatMessage.objects.create(
+            group_chat=self.group,
+            sender=user,
+            text=text,
+        )
+
+    @database_sync_to_async
+    def get_messages_after(self, after_id):
+        try:
+            after_id = int(after_id)
+        except (TypeError, ValueError):
+            return []
+        messages = GroupChatMessage.objects.filter(
+            group_chat=self.group,
+            id__gt=after_id,
+        ).select_related("sender").order_by("id")
+        return [
+            {
+                'id': message.id,
+                'group_chat': self.group_pk,
+                'sender_username': message.sender.username,
+                'text': message.text,
+                'timestamp': message.timestamp.isoformat(),
+            }
+            for message in messages
+        ]
