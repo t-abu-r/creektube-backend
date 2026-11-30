@@ -26,6 +26,21 @@ class Profile(models.Model):
     )
     is_verified = models.BooleanField(default=False)
     notification_reply = models.BooleanField(default=True)
+
+    PRESENCE_PUBLIC = "public"
+    PRESENCE_PRIVATE = "private"
+    PRESENCE_CUSTOM = "custom"
+    PRESENCE_CHOICES = [
+        (PRESENCE_PUBLIC, "Public"),
+        (PRESENCE_PRIVATE, "Private"),
+        (PRESENCE_CUSTOM, "Custom"),
+    ]
+    presence_mode = models.CharField(
+        max_length=10, choices=PRESENCE_CHOICES, default=PRESENCE_PUBLIC
+    )
+    presence_show_online = models.BooleanField(default=True)
+    presence_show_watching = models.BooleanField(default=False)
+
     recovery_email = models.EmailField(blank=True, null=True)
     recovery_email_verified = models.BooleanField(default=False)
 

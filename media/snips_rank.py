@@ -65,7 +65,9 @@ CANDIDATE_LIMIT = 300               # bounded candidate pool per request
 RECENT_HISTORY_LIMIT = 40           # watch events used for user context
 SESSION_LOOKBACK = 12               # last N events power session awareness
 SESSION_WINDOW_HOURS = 24           # only events this fresh shape the session
-WATCHED_LOOKBACK_DAYS = 7           # exclude clips watched recently
+WATCHED_LOOKBACK_DAYS = 7           # watched clips are deferred to the feed tail
+WATCHED_TAIL_LIMIT = 24             # max already-watched clips appended at the end
+WATCHED_TAIL_REASON = "You've watched this before"
 ABANDON_RATIO = 0.2                 # <20% of duration = abandoned
 ABANDON_MIN_SECONDS = 3             # clips under this aren't "abandoned"
 ABANDON_DURATION_MIN = 5            # clips shorter than this can't be abandoned
@@ -581,8 +583,36 @@ def _has_history(ctx):
     )
 
 
+def _watched_tail_pool(snips):
+    """Order already-watched clips for the very end of the recommended feed."""
+    if not snips:
+        return []
+    max_views = max((s.view_count for s in snips), default=1) or 1
+    ordered = sorted(
+        snips,
+        key=lambda s: (
+            recency_score(s.timestamp, half_life_hours=96),
+            popularity_signal(s.view_count, max_views),
+        ),
+        reverse=True,
+    )[:WATCHED_TAIL_LIMIT]
+    return [
+        {
+            "snip": s,
+            "score": recency_score(s.timestamp, half_life_hours=96),
+            "reason": WATCHED_TAIL_REASON,
+        }
+        for s in ordered
+    ]
+
+
 def build_recommended(user, ctx, limit=40, exclude_ids=None):
-    """Personalized ranked feed: score -> diversity -> exploration slots."""
+    """Personalized ranked feed: score -> diversity -> exploration slots.
+
+    Recently watched clips are never mixed into the personalized section;
+    they are appended after all unseen recommendations so fresh interests win
+    first while the catalog can still be replayed once it runs out.
+    """
     qs = (
         base_candidates(exclude_ids=exclude_ids)
         .prefetch_related("tags")
@@ -595,21 +625,24 @@ def build_recommended(user, ctx, limit=40, exclude_ids=None):
     recent_ids = list(ctx["watched_ids"])[:30]
     cowatch_map = build_cowatch_map(user, recent_ids, [s.id for s in ordered]) if recent_ids else {}
 
-    # Exclude hidden/disliked outright plus clips watched recently (a seen clip
-    # is the least valuable thing to show); abandoned clips get a hard penalty
-    # but can still resurface later (avoiding an irreversible one-off block).
-    visible = [
+    # Exclude hidden/disliked outright. Watched clips are split out and only
+    # appended at the full end; abandoned clips get a hard penalty but can
+    # still resurface later (avoiding an irreversible one-off block).
+    blocked = ctx["disliked_ids"] | ctx["hidden_ids"]
+    unseen = [
         s for s in ordered
-        if s.id not in ctx["disliked_ids"]
-        and s.id not in ctx["hidden_ids"]
-        and s.id not in ctx["watched_ids"]
+        if s.id not in blocked and s.id not in ctx["watched_ids"]
+    ]
+    watched = [
+        s for s in ordered
+        if s.id not in blocked and s.id in ctx["watched_ids"]
     ]
 
-    max_likes = max((getattr(s, "num_likes", 0) for s in visible), default=1) or 1
-    max_views = max((s.view_count for s in visible), default=1) or 1
+    max_likes = max((getattr(s, "num_likes", 0) for s in unseen), default=1) or 1
+    max_views = max((s.view_count for s in unseen), default=1) or 1
 
     if not _has_history(ctx):
-        cold = _cold_start_pool(user, visible)
+        cold = _cold_start_pool(user, unseen)
         return [
             {
                 "snip": s,
@@ -620,7 +653,7 @@ def build_recommended(user, ctx, limit=40, exclude_ids=None):
         ]
 
     scored = []
-    for s in visible:
+    for s in unseen:
         metrics = {
             "likes": getattr(s, "num_likes", 0),
             "dislikes": getattr(s, "num_dislikes", 0),
@@ -650,7 +683,7 @@ def build_recommended(user, ctx, limit=40, exclude_ids=None):
                 continue
         result.append(entry)
 
-    return [
+    recommendations = [
         {
             "snip": entry[3],
             "score": entry[1],
@@ -658,6 +691,8 @@ def build_recommended(user, ctx, limit=40, exclude_ids=None):
         }
         for entry in result[:limit]
     ]
+    recommendations.extend(_watched_tail_pool(watched))
+    return recommendations
 
 
 def _cold_start_reason(snip, user, ctx):

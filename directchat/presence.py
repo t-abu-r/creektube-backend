@@ -4,7 +4,6 @@ import logging
 import uuid
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
-from django.contrib.auth.models import User
 from django.conf import settings
 from .models import OnlineUser
 
@@ -41,24 +40,22 @@ class PresenceConsumer(AsyncWebsocketConsumer):
             await self.close()
             return
 
-        self.visible = True
         self._pong_pending = False
         self._ping_task = None
         self._refresh_task = None
+        self.share_watching = False
+        self.followed_ids = await self.get_followed_user_ids(self.user)
+        await self.load_privacy()
 
         status = await self.get_status(self.user)
-        if status == OnlineUser.STATUS_INVISIBLE:
-            self.visible = False
-
         await self.mark_user_status(self.user, status, online=True)
+        await self.clear_watching(self.user)
         await self._set_presence_redis(status)
 
         await self.accept()
         await self.channel_layer.group_add(GROUP_NAME, self.channel_name)
         await self.send_online_users_list()
-
-        if self.visible:
-            await self.broadcast_status(self.user, status)
+        await self.broadcast_current()
 
         try:
             self._ping_task = asyncio.ensure_future(self._ping_loop())
@@ -67,7 +64,8 @@ class PresenceConsumer(AsyncWebsocketConsumer):
             logger.exception("Failed to start background tasks for user=%s",
                              self.user.id)
 
-        logger.info("Presence connect user=%s status=%s", self.user.id, status)
+        logger.info("Presence connect user=%s status=%s mode=%s",
+                    self.user.id, status, self.presence_mode)
 
     async def disconnect(self, close_code):
         if self._ping_task:
@@ -85,12 +83,12 @@ class PresenceConsumer(AsyncWebsocketConsumer):
 
         if getattr(self, "user", None) and self.user.is_authenticated:
             try:
-                if getattr(self, "visible", True):
-                    await self.channel_layer.group_discard(
-                        GROUP_NAME, self.channel_name
-                    )
-                    await self.broadcast_status(self.user, "offline")
+                await self.channel_layer.group_discard(
+                    GROUP_NAME, self.channel_name
+                )
                 await self.mark_user_status(self.user, None, online=False)
+                await self.clear_watching(self.user)
+                await self.broadcast_current()
                 await self._expire_presence_redis()
             except Exception:
                 logger.exception("Disconnect cleanup failed user=%s",
@@ -125,10 +123,9 @@ class PresenceConsumer(AsyncWebsocketConsumer):
         try:
             while True:
                 await asyncio.sleep(REFRESH_EVERY)
-                if getattr(self, "visible", True):
-                    await self._set_presence_redis(
-                        await self.get_status(self.user)
-                    )
+                status = await self.get_status(self.user)
+                await self._set_presence_redis(status)
+                self.followed_ids = await self.get_followed_user_ids(self.user)
         except asyncio.CancelledError:
             return
 
@@ -142,7 +139,22 @@ class PresenceConsumer(AsyncWebsocketConsumer):
             self._pong_pending = False
             return
 
-        if data.get("type") != "set_status":
+        event_type = data.get("type")
+        if event_type == "set_privacy":
+            await self.load_privacy()
+            await self.broadcast_current()
+            return
+
+        if event_type == "set_watching":
+            activity = data.get("activity")
+            share = bool(data.get("share"))
+            await self.save_watching(self.user, activity, share)
+            self.share_watching = share
+            await self.load_privacy()
+            await self.broadcast_current()
+            return
+
+        if event_type != "set_status":
             return
 
         status = data.get("status")
@@ -155,51 +167,93 @@ class PresenceConsumer(AsyncWebsocketConsumer):
 
         await self.mark_user_status(self.user, status, online=True)
         await self._set_presence_redis(status)
-        self.visible = status != OnlineUser.STATUS_INVISIBLE
-
-        if status == OnlineUser.STATUS_INVISIBLE:
-            await self.broadcast_status(self.user, "offline")
-        else:
-            await self.broadcast_status(self.user, status)
+        await self.load_privacy()
+        await self.broadcast_current()
 
         await self.send(text_data=json.dumps({
             "type": "presence",
             "user_id": self.user.id,
             "username": self.user.username,
             "status": status,
+            "activity": None,
         }))
 
     async def presence_user(self, event):
-        await self.send(text_data=json.dumps({
+        payload = {
             "type": "presence",
             "user_id": event["user_id"],
             "username": event["username"],
             "status": event["status"],
-        }))
+            "activity": event.get("activity"),
+        }
+        target_id = payload["user_id"]
+        if target_id != self.user.id and target_id not in self.followed_ids:
+            payload["status"] = "offline"
+            payload["activity"] = None
+        await self.send(text_data=json.dumps(payload))
 
-    async def broadcast_status(self, user, status):
+    async def broadcast_current(self):
+        record = await self.get_online_record(self.user)
+        if record is None:
+            payload = {
+                "user_id": self.user.id,
+                "username": self.user.username,
+                "status": "offline",
+                "activity": None,
+            }
+        else:
+            payload = await self.build_presence_payload(record)
         await self.channel_layer.group_send(
             GROUP_NAME,
-            {
-                "type": "presence.user",
-                "user_id": user.id,
-                "username": user.username,
-                "status": status,
-            },
+            {"type": "presence.user", **payload},
         )
 
     async def send_online_users_list(self):
         online_records = await self.get_online_users()
         for record in online_records:
-            if record.status == OnlineUser.STATUS_INVISIBLE:
-                continue
-            user = record.user
-            await self.send(text_data=json.dumps({
-                "type": "presence",
-                "user_id": user.id,
-                "username": user.username,
-                "status": record.status,
-            }))
+            payload = await self.build_presence_payload(record)
+            if record.user_id != self.user.id and record.user_id not in self.followed_ids:
+                payload["status"] = "offline"
+                payload["activity"] = None
+            await self.send(text_data=json.dumps({"type": "presence", **payload}))
+
+    async def build_presence_payload(self, record):
+        mode, custom_online, custom_watching = await self.get_privacy(record.user)
+        activity = None
+        if record.watching_title:
+            activity = {
+                "kind": record.watching_kind,
+                "id": record.watching_id,
+                "title": record.watching_title,
+                "url": record.watching_url,
+            }
+
+        override = bool(record.share_watching and activity)
+        visible_status = record.status != OnlineUser.STATUS_INVISIBLE
+        online = visible_status
+        if mode == "public":
+            show_activity = True
+        elif mode == "custom":
+            online = visible_status and custom_online
+            show_activity = custom_watching
+        else:
+            online = False
+            show_activity = False
+
+        if override:
+            online = True
+            show_activity = True
+
+        activity_out = activity if (visible_status and show_activity) else None
+        if activity_out:
+            online = True
+
+        return {
+            "user_id": record.user_id,
+            "username": record.user.username,
+            "status": record.status if online else "offline",
+            "activity": activity_out,
+        }
 
     async def _set_presence_redis(self, status):
         try:
@@ -227,12 +281,50 @@ class PresenceConsumer(AsyncWebsocketConsumer):
         except Exception:
             logger.debug("Redis presence delete failed user=%s", self.user.id)
 
+    async def load_privacy(self):
+        self.presence_mode, self.presence_show_online, self.presence_show_watching = (
+            await self.get_privacy(self.user)
+        )
+
+    @database_sync_to_async
+    def get_privacy(self, user):
+        from accounts.models import Profile
+        profile, _ = Profile.objects.get_or_create(user_id=user.id)
+        return (
+            profile.presence_mode,
+            profile.presence_show_online,
+            profile.presence_show_watching,
+        )
+
+    @database_sync_to_async
+    def get_followed_user_ids(self, user):
+        from media.models import Creek
+        return set(
+            Creek.objects.filter(author=user)
+            .values_list("account__user_id", flat=True)
+        )
+
     @database_sync_to_async
     def get_status(self, user):
         try:
             return OnlineUser.objects.get(user=user).status
         except OnlineUser.DoesNotExist:
             return OnlineUser.STATUS_ONLINE
+
+    @database_sync_to_async
+    def get_online_record(self, user):
+        return (
+            OnlineUser.objects.select_related("user", "user__profile")
+            .filter(user=user)
+            .first()
+        )
+
+    @database_sync_to_async
+    def get_online_users(self):
+        return list(
+            OnlineUser.objects.filter(is_online=True)
+            .select_related("user", "user__profile")
+        )
 
     @database_sync_to_async
     def mark_user_status(self, user, status, online):
@@ -249,7 +341,24 @@ class PresenceConsumer(AsyncWebsocketConsumer):
         online_user.save()
 
     @database_sync_to_async
-    def get_online_users(self):
-        return list(
-            OnlineUser.objects.filter(is_online=True).select_related("user")
-        )
+    def save_watching(self, user, activity, share):
+        online_user, _ = OnlineUser.objects.get_or_create(user=user)
+        if not activity:
+            online_user.watching_kind = ""
+            online_user.watching_id = ""
+            online_user.watching_title = ""
+            online_user.watching_url = ""
+            online_user.share_watching = False
+        else:
+            online_user.watching_kind = str(activity.get("kind") or "")[:16]
+            online_user.watching_id = str(activity.get("id") or "")[:64]
+            online_user.watching_title = str(activity.get("title") or "")[:255]
+            online_user.watching_url = str(activity.get("url") or "")[:512]
+            online_user.share_watching = bool(share)
+        online_user.save(update_fields=[
+            "watching_kind", "watching_id", "watching_title",
+            "watching_url", "share_watching",
+        ])
+
+    async def clear_watching(self, user):
+        await self.save_watching(user, None, False)

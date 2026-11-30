@@ -151,6 +151,7 @@ class CommentSerializer(serializers.ModelSerializer):
 class SnipSerializer(serializers.ModelSerializer):
     author = serializers.CharField(source="author.username", read_only=True)
     author_id = serializers.SerializerMethodField()
+    author_user_id = serializers.IntegerField(source="author_id", read_only=True)
     author_avatar = serializers.SerializerMethodField()
     author_active = serializers.SerializerMethodField()
     video = serializers.SerializerMethodField()
@@ -174,7 +175,7 @@ class SnipSerializer(serializers.ModelSerializer):
         model = Snip
         fields = [
             "id", "title", "description", "video", "thumbnail", "visibility", "timestamp",
-            "is_approved", "author", "author_id", "author_avatar", "author_active",
+            "is_approved", "author", "author_id", "author_user_id", "author_avatar", "author_active",
             "view_count", "like_count", "dislike_count", "is_liked", "is_saved", "is_disliked",
             "source_type", "content_type", "duration", "tags", "category", "category_name",
             "comment_count", "creator_followers", "is_followed", "creator_verified", "reason",

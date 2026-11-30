@@ -82,6 +82,11 @@ class OnlineUser(models.Model):
         choices=STATUS_CHOICES,
         default=STATUS_ONLINE,
     )
+    watching_kind = models.CharField(max_length=16, blank=True, default="")
+    watching_id = models.CharField(max_length=64, blank=True, default="")
+    watching_title = models.CharField(max_length=255, blank=True, default="")
+    watching_url = models.CharField(max_length=512, blank=True, default="")
+    share_watching = models.BooleanField(default=False)
 
     def __str__(self):
         return f"{self.user.username} - {self.status}"

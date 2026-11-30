@@ -9,6 +9,8 @@ from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from accounts.models import Profile
+
 from . import ranking
 from . import snips_rank
 from .consumers import SnipFeedConsumer
@@ -1585,6 +1587,17 @@ class SnipRecommendationIntegrationTests(TestCase):
         titles = [r["snip"].title for r in result]
         self.assertLess(titles.index("matched"), titles.index("mismatched"))
 
+    def test_watched_snips_appear_after_unwatched(self):
+        watched = make_snip(self.creator_a, self.gaming, hours_old=2, title="watched")
+        make_snip_event(self.viewer, watched, hours_ago=1, duration=15)
+        make_snip(self.creator_b, self.cooking, hours_old=1, title="unwatched")
+        ctx = snips_rank.build_user_context(self.viewer)
+        result = snips_rank.build_recommended(self.viewer, ctx, limit=10)
+        titles = [r["snip"].title for r in result]
+        self.assertIn("watched", titles)
+        self.assertLess(titles.index("unwatched"), titles.index("watched"))
+        self.assertEqual(result[-1]["reason"], "You've watched this before")
+
     def test_disliked_snip_is_excluded(self):
         bad = make_snip(self.creator_a, self.gaming, hours_old=1, title="bad")
         good = make_snip(self.creator_b, self.gaming, hours_old=1, title="good")
@@ -1680,6 +1693,20 @@ class SnipRecommendationApiTests(TestCase):
         resp = self.client.get("/media/snip/feed/", {"exclude_ids": str(self.snip.id)})
         titles = [item["title"] for item in resp.data["results"]]
         self.assertNotIn("api_snip", titles)
+
+    def test_feed_serializes_author_user_id(self):
+        resp = self.client.get("/media/snip/feed/")
+        item = next(i for i in resp.data["results"] if i["id"] == self.snip.id)
+        self.assertEqual(item["author_user_id"], self.creator.id)
+
+    def test_watched_snip_is_last_in_feed(self):
+        make_snip_event(self.viewer, self.snip, hours_ago=1, duration=15)
+        make_snip(self.creator, self.cooking, title="new_snip")
+        self._auth()
+        resp = self.client.get("/media/snip/feed/", {"page_size": 50})
+        results = resp.data["results"]
+        self.assertEqual(results[-1]["id"], self.snip.id)
+        self.assertEqual(results[-1]["reason"], snips_rank.WATCHED_TAIL_REASON)
 
     def test_feed_pagination(self):
         resp = self.client.get("/media/snip/feed/", {"page_size": 1, "page": 1})
@@ -1901,3 +1928,45 @@ class RedisConfigTests(SimpleTestCase):
             os.environ.pop("REDIS_URL", None)
             self.assertEqual(self._url(), "")
 
+
+
+class UserSettingsPrivacyTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="privacy-user", password="pw-test-123"
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def test_default_privacy_settings_are_public(self):
+        response = self.client.get("/media/settings/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["presence_mode"], "public")
+        self.assertTrue(response.data["presence_show_online"])
+        self.assertFalse(response.data["presence_show_watching"])
+
+    def test_privacy_mode_and_custom_flags_persist(self):
+        response = self.client.put(
+            "/media/settings/",
+            {
+                "presence_mode": "custom",
+                "presence_show_online": False,
+                "presence_show_watching": True,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        profile = Profile.objects.get(user=self.user)
+        self.assertEqual(profile.presence_mode, "custom")
+        self.assertFalse(profile.presence_show_online)
+        self.assertTrue(profile.presence_show_watching)
+
+    def test_invalid_privacy_mode_is_ignored(self):
+        Profile.objects.get_or_create(user=self.user)
+        response = self.client.put(
+            "/media/settings/",
+            {"presence_mode": "anything"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Profile.objects.get(user=self.user).presence_mode, "public")

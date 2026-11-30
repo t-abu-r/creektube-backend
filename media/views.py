@@ -2354,6 +2354,9 @@ class UserSettings(APIView):
             "bio": profile.bio or "",
             "avatar": request.build_absolute_uri(profile.avatar.url) if profile.avatar else None,
             "notification_reply": profile.notification_reply,
+            "presence_mode": profile.presence_mode,
+            "presence_show_online": profile.presence_show_online,
+            "presence_show_watching": profile.presence_show_watching,
         }, status=status.HTTP_200_OK)
 
     def put(self, request):
@@ -2367,11 +2370,26 @@ class UserSettings(APIView):
         if notification_reply is not None:
             profile.notification_reply = bool(notification_reply)
 
-        profile.save(update_fields=['bio', 'notification_reply'])
+        mode = request.data.get("presence_mode")
+        if mode in dict(Profile.PRESENCE_CHOICES):
+            profile.presence_mode = mode
+
+        for field in ("presence_show_online", "presence_show_watching"):
+            value = request.data.get(field)
+            if value is not None:
+                setattr(profile, field, bool(value))
+
+        profile.save(update_fields=[
+            'bio', 'notification_reply', 'presence_mode',
+            'presence_show_online', 'presence_show_watching',
+        ])
 
         return Response({
             "message": "Settings updated",
             "notification_reply": profile.notification_reply,
+            "presence_mode": profile.presence_mode,
+            "presence_show_online": profile.presence_show_online,
+            "presence_show_watching": profile.presence_show_watching,
         }, status=status.HTTP_200_OK)
 
 
@@ -2638,7 +2656,18 @@ class SnipFeed(APIView):
             youtube_items = build_youtube_follows_feed(user, limit=40, shorts=True)
 
         native_items = _serialize_snips(native_entries, request)
+        watched_tail = []
+        if mode == "recommended":
+            watched_tail = [
+                item for item in native_items
+                if item.get("reason") == snips_rank.WATCHED_TAIL_REASON
+            ]
+            native_items = [
+                item for item in native_items
+                if item.get("reason") != snips_rank.WATCHED_TAIL_REASON
+            ]
         combined = interleave_feed(native_items, youtube_items, ratio=HYBRID_YOUTUBE_RATIO)
+        combined.extend(watched_tail)
 
         total = len(combined)
         start = (page - 1) * page_size
