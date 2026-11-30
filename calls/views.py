@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from django.conf import settings
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -63,10 +65,10 @@ def create_call_token(request):
             api.AccessToken(
                 settings.LIVEKIT_API_KEY,
                 settings.LIVEKIT_API_SECRET,
-                ttl="1h",
             )
             .with_identity(str(request.user.id))
             .with_name(request.user.username)
+            .with_ttl(timedelta(hours=1))
             .with_grants(
                 api.VideoGrants(
                     room_join=True,
