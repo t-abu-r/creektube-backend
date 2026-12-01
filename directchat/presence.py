@@ -145,6 +145,11 @@ class PresenceConsumer(AsyncWebsocketConsumer):
             await self.broadcast_current()
             return
 
+        if event_type == "refresh_follows":
+            self.followed_ids = await self.get_followed_user_ids(self.user)
+            await self.send_online_users_list()
+            return
+
         if event_type == "set_watching":
             activity = data.get("activity")
             share = bool(data.get("share"))
@@ -179,45 +184,56 @@ class PresenceConsumer(AsyncWebsocketConsumer):
         }))
 
     async def presence_user(self, event):
-        payload = {
-            "type": "presence",
-            "user_id": event["user_id"],
-            "username": event["username"],
-            "status": event["status"],
-            "activity": event.get("activity"),
-        }
-        target_id = payload["user_id"]
-        if target_id != self.user.id and target_id not in self.followed_ids:
-            payload["status"] = "offline"
-            payload["activity"] = None
-        await self.send(text_data=json.dumps(payload))
-
-    async def broadcast_current(self):
-        record = await self.get_online_record(self.user)
+        target_id = event["user_id"]
+        record = await self.get_online_record_by_id(target_id)
         if record is None:
             payload = {
-                "user_id": self.user.id,
-                "username": self.user.username,
+                "type": "presence",
+                "user_id": target_id,
+                "username": event.get("username", ""),
                 "status": "offline",
                 "activity": None,
             }
         else:
-            payload = await self.build_presence_payload(record)
+            payload = await self.build_presence_payload(
+                record,
+                is_self=target_id == self.user.id,
+                is_follower=target_id in self.followed_ids,
+            )
+            payload["type"] = "presence"
+        await self.send(text_data=json.dumps(payload))
+
+    async def broadcast_current(self):
         await self.channel_layer.group_send(
             GROUP_NAME,
-            {"type": "presence.user", **payload},
+            {
+                "type": "presence.user",
+                "user_id": self.user.id,
+                "username": self.user.username,
+            },
         )
 
     async def send_online_users_list(self):
         online_records = await self.get_online_users()
         for record in online_records:
-            payload = await self.build_presence_payload(record)
-            if record.user_id != self.user.id and record.user_id not in self.followed_ids:
-                payload["status"] = "offline"
-                payload["activity"] = None
+            payload = await self.build_presence_payload(
+                record,
+                is_self=record.user_id == self.user.id,
+                is_follower=record.user_id in self.followed_ids,
+            )
             await self.send(text_data=json.dumps({"type": "presence", **payload}))
 
-    async def build_presence_payload(self, record):
+    async def build_presence_payload(
+        self, record, is_self=False, is_follower=False
+    ):
+        if not getattr(record, "is_online", True):
+            return {
+                "user_id": record.user_id,
+                "username": record.user.username,
+                "status": "offline",
+                "activity": None,
+            }
+
         mode, custom_online, custom_watching = await self.get_privacy(record.user)
         activity = None
         if record.watching_title:
@@ -230,28 +246,45 @@ class PresenceConsumer(AsyncWebsocketConsumer):
 
         override = bool(record.share_watching and activity)
         visible_status = record.status != OnlineUser.STATUS_INVISIBLE
-        online = visible_status
-        if mode == "public":
-            show_activity = True
-        elif mode == "custom":
-            online = visible_status and custom_online
+        status_visible = visible_status
+        show_activity = True
+
+        if mode == "custom":
+            status_visible = visible_status and custom_online
             show_activity = custom_watching
-        else:
-            online = False
-            show_activity = False
 
         if override:
-            online = True
+            status_visible = True
             show_activity = True
 
-        activity_out = activity if (visible_status and show_activity) else None
+        can_see_activity = is_self or is_follower
+        activity_out = (
+            activity
+            if can_see_activity and show_activity and (visible_status or override)
+            else None
+        )
         if activity_out:
-            online = True
+            status_visible = True
+
+        if is_self:
+            status = record.status if visible_status else "offline"
+        elif is_follower:
+            status = record.status if status_visible else "offline"
+        else:
+            status = (
+                record.status
+                if mode == "public" and visible_status and status_visible
+                else "offline"
+            )
+            activity_out = None
+
+        if activity_out and status == OnlineUser.STATUS_INVISIBLE:
+            status = OnlineUser.STATUS_ONLINE
 
         return {
             "user_id": record.user_id,
             "username": record.user.username,
-            "status": record.status if online else "offline",
+            "status": status,
             "activity": activity_out,
         }
 
@@ -316,6 +349,14 @@ class PresenceConsumer(AsyncWebsocketConsumer):
         return (
             OnlineUser.objects.select_related("user", "user__profile")
             .filter(user=user)
+            .first()
+        )
+
+    @database_sync_to_async
+    def get_online_record_by_id(self, user_id):
+        return (
+            OnlineUser.objects.select_related("user", "user__profile")
+            .filter(user_id=user_id)
             .first()
         )
 
