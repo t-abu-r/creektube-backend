@@ -1,6 +1,6 @@
 from django.contrib import admin
-from .models import (Video, Comment, MediaProfile, CategoryVideo, Snip, ModActionLog, Story, StoryView,
-                     SnipDislike, SnipSave, SnipFeedback, Creek)
+from .models import (Video, Comment, MediaProfile, CategoryVideo, Snip, ModActionLog,
+                     SnipDislike, SnipSave, SnipFeedback, Creek, Story, StoryView)
 
 class VideoAdmin(admin.ModelAdmin):
     list_display = ['title', 'author', 'is_approved', 'timestamp', 'view_count']
@@ -44,6 +44,17 @@ class SnipFeedbackAdmin(admin.ModelAdmin):
     search_fields = ['author__username', 'snip__title']
 
 
+class StoryAdmin(admin.ModelAdmin):
+    list_display = ['id', 'author', 'media_type', 'created_at', 'expires_at']
+    list_filter = ['media_type', 'created_at']
+    search_fields = ['author__username', 'caption']
+
+
+class StoryViewAdmin(admin.ModelAdmin):
+    list_display = ['story', 'viewer', 'viewed_at']
+    search_fields = ['viewer__username', 'story__author__username']
+
+
 admin.site.register(Video, VideoAdmin)
 admin.site.register(Snip, SnipAdmin)
 admin.site.register(Comment)
@@ -54,16 +65,5 @@ admin.site.register(Creek)
 admin.site.register(SnipDislike, SnipDislikeAdmin)
 admin.site.register(SnipSave, SnipSaveAdmin)
 admin.site.register(SnipFeedback, SnipFeedbackAdmin)
-
-
-class StoryAdmin(admin.ModelAdmin):
-    list_display = ['id', 'author', 'media_type', 'created_at', 'expires_at']
-    list_filter = ['media_type', 'created_at']
-    search_fields = ['author__username', 'caption']
-
-class StoryViewAdmin(admin.ModelAdmin):
-    list_display = ['story', 'viewer', 'viewed_at']
-    search_fields = ['viewer__username', 'story__author__username']
-
 admin.site.register(Story, StoryAdmin)
 admin.site.register(StoryView, StoryViewAdmin)
