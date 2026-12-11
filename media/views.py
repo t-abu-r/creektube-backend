@@ -2270,13 +2270,20 @@ class Account(APIView):
         # Featured video (most viewed public video)
         featured = videos.filter(visibility="public").order_by('-view_count').first()
 
-        now = timezone.now()
-        stories_qs = Story.objects.filter(author=user, expires_at__gt=now).order_by("created_at")
-        seen_story_ids = set()
-        if request.user.is_authenticated:
-            seen_story_ids = set(StoryView.objects.filter(viewer=request.user, story__in=stories_qs).values_list("story_id", flat=True))
-        stories_payload = StorySerializer(stories_qs, many=True, context={"request": request, "seen_story_ids": seen_story_ids}).data
-        has_unseen_story = any(not s.get("is_seen") for s in stories_payload)
+        stories_payload = []
+        has_unseen_story = False
+        try:
+            now = timezone.now()
+            stories_qs = Story.objects.filter(author=user, expires_at__gt=now).order_by("created_at")
+            seen_story_ids = set()
+            if request.user.is_authenticated:
+                seen_story_ids = set(StoryView.objects.filter(viewer=request.user, story__in=stories_qs).values_list("story_id", flat=True))
+            stories_payload = StorySerializer(stories_qs, many=True, context={"request": request, "seen_story_ids": seen_story_ids}).data
+            has_unseen_story = any(not s.get("is_seen") for s in stories_payload)
+        except Exception:
+            # Stories tables may not be migrated yet; don't break account pages.
+            stories_payload = []
+            has_unseen_story = False
 
         return Response({
             "profile": profile_data,
@@ -2767,11 +2774,14 @@ class StoryFeed(APIView):
 
     def get(self, request):
         now = timezone.now()
-        stories = (
-            Story.objects.filter(expires_at__gt=now, author__is_active=True)
-            .select_related("author", "author__profile", "author__mediaprofile")
-            .order_by("author_id", "created_at")
-        )
+        try:
+            stories = (
+                Story.objects.filter(expires_at__gt=now, author__is_active=True)
+                .select_related("author", "author__profile", "author__mediaprofile")
+                .order_by("author_id", "created_at")
+            )
+        except Exception:
+            return Response({"results": [], "count": 0})
         author_id = request.query_params.get("author_id")
         if author_id:
             stories = stories.filter(author__mediaprofile__id=author_id)
