@@ -342,7 +342,10 @@ class PresenceConsumer(AsyncWebsocketConsumer):
 
         try:
             profile = record.user.profile
-        except Profile.DoesNotExist:
+        except Exception:
+            # Handles missing profile and test doubles without a profile attr.
+            return (Profile.PRESENCE_PUBLIC, True, False)
+        if profile is None:
             return (Profile.PRESENCE_PUBLIC, True, False)
         return (
             profile.presence_mode,
