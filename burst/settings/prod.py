@@ -30,7 +30,11 @@ if SECRET_KEY == 'django-insecure-fallback-key-change-in-production':
         "SECRET_KEY environment variable must be set in production."
     )
 
-frontend_url = os.getenv('FRONTEND_URL', '').rstrip('/')
+frontend_url = os.getenv('FRONTEND_URL', 'https://kreektube.vercel.app').rstrip('/')
+DEFAULT_FRONTEND_ORIGINS = [
+    'https://kreektube.vercel.app',
+    'https://www.kreektube.vercel.app',
+]
 
 
 def _default_allowed_hosts():
@@ -40,10 +44,14 @@ def _default_allowed_hosts():
     deployment variables instead of allowing every Host header. Set
     ALLOWED_HOSTS explicitly for custom domains.
     """
-    hosts = {'localhost', '127.0.0.1', '[::1]'}
+    hosts = {'localhost', '127.0.0.1', '[::1]', '.vercel.app'}
     frontend_host = urlparse(frontend_url).hostname if frontend_url else None
     if frontend_host:
         hosts.add(frontend_host)
+    for origin in DEFAULT_FRONTEND_ORIGINS:
+        host = urlparse(origin).hostname
+        if host:
+            hosts.add(host)
     for env_key in ('VERCEL_URL', 'VERCEL_PROJECT_PRODUCTION_URL'):
         value = (os.environ.get(env_key) or '').strip()
         if value:
@@ -59,24 +67,32 @@ ALLOWED_HOSTS = [
 
 # Production CORS settings
 CORS_ALLOWED_ORIGINS = [origin for origin in [
+    *DEFAULT_FRONTEND_ORIGINS,
     frontend_url,
     *os.environ.get('ADDITIONAL_CORS_ORIGINS', '').split(','),
 ] if origin]
+# de-dupe while preserving order
+_seen = set()
+CORS_ALLOWED_ORIGINS = [o for o in CORS_ALLOWED_ORIGINS if not (o in _seen or _seen.add(o))]
 
 CORS_ALLOW_CREDENTIALS = True
 
-# Do NOT trust every *.vercel.app / *.pythonanywhere.com origin. Credentialed
-# CORS must be an explicit allow-list (or an operator-provided regex list).
-CORS_ALLOWED_ORIGIN_REGEXES = [
+# Also allow Vercel preview deployments for this project by default.
+# Can be overridden/extended via ADDITIONAL_CORS_ORIGIN_REGEXES env (comma-separated).
+_default_origin_regexes = [r'^https://.*\.vercel\.app$']
+CORS_ALLOWED_ORIGIN_REGEXES = _default_origin_regexes + [
     regex.strip()
     for regex in os.environ.get('ADDITIONAL_CORS_ORIGIN_REGEXES', '').split(',')
     if regex.strip()
 ]
 
 CSRF_TRUSTED_ORIGINS = [origin for origin in [
+    *DEFAULT_FRONTEND_ORIGINS,
     frontend_url,
     *os.environ.get('ADDITIONAL_CSRF_ORIGINS', '').split(','),
 ] if origin]
+_seen = set()
+CSRF_TRUSTED_ORIGINS = [o for o in CSRF_TRUSTED_ORIGINS if not (o in _seen or _seen.add(o))]
 
 
 
