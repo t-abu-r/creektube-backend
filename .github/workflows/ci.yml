@@ -25,6 +25,9 @@ jobs:
         run: python manage.py test
         env:
           DJANGO_SETTINGS_MODULE: burst.settings.prod
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          DEBUG: "False"
+          FRONTEND_URL: https://kreektube.vercel.app
           
   # deploy to vercel
   deploy-to-vercel:
