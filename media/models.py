@@ -464,6 +464,7 @@ class Story(models.Model):
     expires_at = models.DateTimeField(db_index=True)
     media_public_id = models.CharField(max_length=255, blank=True, default="")
     thumbnail_public_id = models.CharField(max_length=255, blank=True, default="")
+    overlays = models.JSONField(default=list, blank=True)
 
     class Meta:
         ordering = ["created_at"]

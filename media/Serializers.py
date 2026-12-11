@@ -405,7 +405,7 @@ class StorySerializer(serializers.ModelSerializer):
         fields = [
             "id", "author", "author_id", "author_avatar", "media", "media_type",
             "thumbnail", "caption", "duration_seconds", "created_at", "expires_at",
-            "is_seen", "view_count",
+            "is_seen", "view_count", "overlays",
         ]
 
     def get_author_id(self, obj):

@@ -2775,62 +2775,65 @@ class StoryFeed(APIView):
     def get(self, request):
         now = timezone.now()
         try:
-            stories = (
+            stories_qs = (
                 Story.objects.filter(expires_at__gt=now, author__is_active=True)
                 .select_related("author", "author__profile", "author__mediaprofile")
                 .order_by("author_id", "created_at")
             )
+            author_id = request.query_params.get("author_id")
+            if author_id:
+                stories_qs = stories_qs.filter(author__mediaprofile__id=author_id)
+            username = request.query_params.get("username")
+            if username:
+                stories_qs = stories_qs.filter(author__username=username)
+
+            stories = list(stories_qs)
+            seen_ids = set()
+            if request.user.is_authenticated and stories:
+                seen_ids = set(
+                    StoryView.objects.filter(viewer=request.user, story__in=stories).values_list("story_id", flat=True)
+                )
+
+            groups = {}
+            for story in stories:
+                key = story.author_id
+                g = groups.get(key)
+                if g is None:
+                    profile = getattr(story.author, "profile", None)
+                    avatar = profile.avatar.url if (profile and profile.avatar) else None
+                    if avatar and request and not str(avatar).startswith(("http://", "https://")):
+                        avatar = request.build_absolute_uri(avatar)
+                    media_profile = getattr(story.author, "mediaprofile", None)
+                    g = {
+                        "author": story.author.username,
+                        "author_id": media_profile.id if media_profile else story.author_id,
+                        "author_user_id": story.author_id,
+                        "author_avatar": avatar,
+                        "has_unseen": False,
+                        "latest_at": story.created_at,
+                        "stories": [],
+                    }
+                    groups[key] = g
+                g["stories"].append(story)
+                g["latest_at"] = story.created_at
+                if story.id not in seen_ids:
+                    g["has_unseen"] = True
+
+            ordered = sorted(groups.values(), key=lambda x: (not x["has_unseen"], -x["latest_at"].timestamp()))
+            payload = []
+            for g in ordered:
+                payload.append({
+                    "author": g["author"],
+                    "author_id": g["author_id"],
+                    "author_avatar": g["author_avatar"],
+                    "has_unseen": g["has_unseen"],
+                    "latest_at": g["latest_at"],
+                    "stories": StorySerializer(g["stories"], many=True, context={"request": request, "seen_story_ids": seen_ids}).data,
+                })
+            return Response({"results": payload, "count": len(payload)})
         except Exception:
+            # Stories tables may not be migrated yet; don't break feed.
             return Response({"results": [], "count": 0})
-        author_id = request.query_params.get("author_id")
-        if author_id:
-            stories = stories.filter(author__mediaprofile__id=author_id)
-        username = request.query_params.get("username")
-        if username:
-            stories = stories.filter(author__username=username)
-        seen_ids = set()
-        if request.user.is_authenticated:
-            seen_ids = set(
-                StoryView.objects.filter(viewer=request.user, story__in=stories).values_list("story_id", flat=True)
-            )
-
-        groups = {}
-        for story in stories:
-            key = story.author_id
-            g = groups.get(key)
-            if g is None:
-                profile = getattr(story.author, "profile", None)
-                avatar = profile.avatar.url if (profile and profile.avatar) else None
-                if avatar and request and not str(avatar).startswith(("http://", "https://")):
-                    avatar = request.build_absolute_uri(avatar)
-                media_profile = getattr(story.author, "mediaprofile", None)
-                g = {
-                    "author": story.author.username,
-                    "author_id": media_profile.id if media_profile else story.author_id,
-                    "author_user_id": story.author_id,
-                    "author_avatar": avatar,
-                    "has_unseen": False,
-                    "latest_at": story.created_at,
-                    "stories": [],
-                }
-                groups[key] = g
-            g["stories"].append(story)
-            g["latest_at"] = story.created_at
-            if story.id not in seen_ids:
-                g["has_unseen"] = True
-
-        ordered = sorted(groups.values(), key=lambda x: (not x["has_unseen"], -x["latest_at"].timestamp()))
-        payload = []
-        for g in ordered:
-            payload.append({
-                "author": g["author"],
-                "author_id": g["author_id"],
-                "author_avatar": g["author_avatar"],
-                "has_unseen": g["has_unseen"],
-                "latest_at": g["latest_at"],
-                "stories": StorySerializer(g["stories"], many=True, context={"request": request, "seen_story_ids": seen_ids}).data,
-            })
-        return Response({"results": payload, "count": len(payload)})
 
 
 class StoryUpload(APIView):
@@ -2874,6 +2877,25 @@ class StoryUpload(APIView):
         else:
             duration_seconds = 5
 
+        overlays = request.data.get("overlays") or []
+        if not isinstance(overlays, list):
+            overlays = []
+        # keep overlays small/safe
+        clean_overlays = []
+        for o in overlays[:20]:
+            if not isinstance(o, dict):
+                continue
+            clean_overlays.append({
+                "type": str(o.get("type") or "text")[:20],
+                "text": str(o.get("text") or "")[:200],
+                "color": str(o.get("color") or "#ffffff")[:20],
+                "size": max(12, min(int(o.get("size") or 28), 72)),
+                "x": max(0, min(float(o.get("x") or 50), 100)),
+                "y": max(0, min(float(o.get("y") or 70), 100)),
+                "align": str(o.get("align") or "center")[:10],
+                "bg": str(o.get("bg") or "")[:30],
+            })
+
         story = Story.objects.create(
             author=request.user,
             media=media_url,
@@ -2884,6 +2906,7 @@ class StoryUpload(APIView):
             expires_at=timezone.now() + timedelta(hours=30),
             media_public_id=media_public_id,
             thumbnail_public_id=thumbnail_public_id,
+            overlays=clean_overlays,
         )
         record_upload(request.user)
         return Response(StorySerializer(story, context={"request": request}).data, status=201)
