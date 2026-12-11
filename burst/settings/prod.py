@@ -31,6 +31,7 @@ if SECRET_KEY == 'django-insecure-fallback-key-change-in-production':
     )
 
 frontend_url = os.getenv('FRONTEND_URL', 'https://kreektube.vercel.app').rstrip('/')
+FRONTEND_URL = frontend_url
 DEFAULT_FRONTEND_ORIGINS = [
     'https://kreektube.vercel.app',
     'https://www.kreektube.vercel.app',

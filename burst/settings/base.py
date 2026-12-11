@@ -224,7 +224,7 @@ WHITENOISE_USE_FINDERS = True
 # production settings module refuses to boot with it (see prod.py).
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-fallback-key-change-in-production')
 
-# Frontend URL for email links
+# Frontend URL for email links (dev default; prod overrides via env/prod.py)
 FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:3000')
 
 # Database - use DATABASE_URL if provided, fallback to SQLite
