@@ -6,6 +6,23 @@ from .tags import tag_names_for
 from .youtube import YOUTUBE_SYSTEM_USERNAME
 
 
+def _media_url(request, file_field):
+    """Build an absolute URL for an ``ImageField``/``FileField`` safely.
+
+    Handles already-absolute CDN URLs (Cloudinary) without double-prefixing
+    and returns ``None`` when the value is empty or has no backing file.
+    """
+    if not file_field:
+        return None
+    try:
+        url = file_field.url
+    except (ValueError, AttributeError):
+        return None
+    if url.startswith(("http://", "https://")):
+        return url
+    return request.build_absolute_uri(url) if request else url
+
+
 class MediaProfileSerializer(serializers.ModelSerializer):
     username = serializers.CharField(source='user.username', read_only=True)
     avatar = serializers.SerializerMethodField()
@@ -22,36 +39,23 @@ class MediaProfileSerializer(serializers.ModelSerializer):
 
     def get_thumbnail(self, obj):
         request = self.context.get("request")
-        try:
-            profile = Profile.objects.get(user=obj.user)
-            if profile.avatar:
-                if request:
-                    return request.build_absolute_uri(profile.avatar.url)
-                return profile.avatar.url
-            return None
-        except Profile.DoesNotExist:
-            return None
+        profile = getattr(obj.user, "profile", None)
+        if profile and profile.avatar:
+            return _media_url(request, profile.avatar)
+        return None
 
     def get_avatar(self, obj):
         request = self.context.get("request")
-        try:
-            profile = Profile.objects.get(user=obj.user)
-            if profile.avatar:
-                if request:
-                    return request.build_absolute_uri(profile.avatar.url)
-                return profile.avatar.url
-            return None
-        except Profile.DoesNotExist:
-            return None
-
+        profile = getattr(obj.user, "profile", None)
+        if profile and profile.avatar:
+            return _media_url(request, profile.avatar)
+        return None
 
     def get_banner(self, obj):
         if not obj.banner:
             return None
         request = self.context.get("request")
-        if request:
-            return request.build_absolute_uri(obj.banner.url)
-        return obj.banner.url
+        return _media_url(request, obj.banner)
 
 
 class CategoryVideoSerializer(serializers.ModelSerializer):
@@ -115,22 +119,15 @@ class CommentSerializer(serializers.ModelSerializer):
         return False
 
     def get_author_id(self, obj):
-        try:
-            return MediaProfile.objects.get(user=obj.author).id
-        except MediaProfile.DoesNotExist:
-            return None
+        media_profile = getattr(obj.author, "mediaprofile", None)
+        return media_profile.id if media_profile else None
 
     def get_author_avatar(self, obj):
         request = self.context.get("request")
-        try:
-            profile = Profile.objects.get(user=obj.author)
-            if profile.avatar:
-                if request:
-                    return request.build_absolute_uri(profile.avatar.url)
-                return profile.avatar.url
-            return None
-        except Profile.DoesNotExist:
-            return None
+        profile = getattr(obj.author, "profile", None)
+        if profile and profile.avatar:
+            return _media_url(request, profile.avatar)
+        return None
 
     def get_replies(self, obj):
         if obj.parent is not None:
@@ -211,15 +208,9 @@ class SnipSerializer(serializers.ModelSerializer):
         return obj.thumbnail
 
     def get_author_avatar(self, obj):
-        try:
-            profile = getattr(obj.author, "profile", None)
-            if profile and profile.avatar:
-                url = profile.avatar.url
-                if url.startswith("http"):
-                    return url
-                return url.lstrip('/')
-        except Exception:
-            pass
+        profile = getattr(obj.author, "profile", None)
+        if profile and profile.avatar:
+            return _media_url(self.context.get("request"), profile.avatar)
         return None
 
     def get_is_liked(self, obj):
@@ -372,10 +363,8 @@ class VideoSerializer(serializers.ModelSerializer):
     def get_author_id(self, obj):
         if obj.source_type == "YOUTUBE":
             return None
-        try:
-            return MediaProfile.objects.get(user=obj.author).id
-        except MediaProfile.DoesNotExist:
-            return None
+        media_profile = getattr(obj.author, "mediaprofile", None)
+        return media_profile.id if media_profile else None
 
     def get_video(self, obj):
         if not obj.video:
@@ -397,16 +386,78 @@ class VideoSerializer(serializers.ModelSerializer):
         if obj.source_type == "YOUTUBE" and obj.youtube_channel_id:
             from .youtube import youtube_channel_avatars_for
             return youtube_channel_avatars_for([obj.youtube_channel_id]).get(obj.youtube_channel_id)
-        try:
-            profile = getattr(obj.author, "profile", None)
-            if profile and profile.avatar:
-                url = profile.avatar.url
-                if url.startswith("http"):
-                    return url
-                return url.lstrip('/')
-        except Exception:
-            pass
+        profile = getattr(obj.author, "profile", None)
+        if profile and profile.avatar:
+            return _media_url(self.context.get("request"), profile.avatar)
         return None
+
+class StorySerializer(serializers.ModelSerializer):
+    author = serializers.CharField(source="author.username", read_only=True)
+    author_id = serializers.SerializerMethodField()
+    author_avatar = serializers.SerializerMethodField()
+    media = serializers.SerializerMethodField()
+    thumbnail = serializers.SerializerMethodField()
+    is_seen = serializers.SerializerMethodField()
+    view_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Story
+        fields = [
+            "id", "author", "author_id", "author_avatar", "media", "media_type",
+            "thumbnail", "caption", "duration_seconds", "created_at", "expires_at",
+            "is_seen", "view_count",
+        ]
+
+    def get_author_id(self, obj):
+        profile = getattr(obj.author, "mediaprofile", None)
+        return profile.pk if profile else obj.author.id
+
+    def get_author_avatar(self, obj):
+        profile = getattr(obj.author, "profile", None)
+        if profile and profile.avatar:
+            return _media_url(self.context.get("request"), profile.avatar)
+        return None
+
+    def _abs(self, value):
+        if not value:
+            return None
+        if str(value).startswith(("http://", "https://")):
+            return value
+        request = self.context.get("request")
+        return request.build_absolute_uri(value) if request else value
+
+    def get_media(self, obj):
+        return self._abs(obj.media)
+
+    def get_thumbnail(self, obj):
+        return self._abs(obj.thumbnail or obj.media)
+
+    def get_is_seen(self, obj):
+        seen_ids = self.context.get("seen_story_ids")
+        if isinstance(seen_ids, (set, list, dict)):
+            return obj.id in seen_ids
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user and user.is_authenticated:
+            return obj.views.filter(viewer=user).exists()
+        return False
+
+    def get_view_count(self, obj):
+        annotated = getattr(obj, "view_count_annotated", None)
+        if annotated is not None:
+            return annotated
+        return obj.views.count()
+
+
+class StoryGroupSerializer(serializers.Serializer):
+    author = serializers.CharField()
+    author_id = serializers.IntegerField()
+    author_avatar = serializers.CharField(allow_null=True)
+    has_unseen = serializers.BooleanField()
+    latest_at = serializers.DateTimeField()
+    stories = StorySerializer(many=True)
+
+
 class NotificationSerializer(serializers.ModelSerializer):
     actor_name = serializers.CharField(source="actor.username", read_only=True)
     actor_avatar = serializers.SerializerMethodField()
@@ -419,15 +470,10 @@ class NotificationSerializer(serializers.ModelSerializer):
 
     def get_actor_avatar(self, obj):
         request = self.context.get("request")
-        try:
-            profile = Profile.objects.get(user=obj.actor)
-            if profile.avatar:
-                if request:
-                    return request.build_absolute_uri(profile.avatar.url)
-                return profile.avatar.url
-            return None
-        except Profile.DoesNotExist:
-            return None
+        profile = getattr(obj.actor, "profile", None)
+        if profile and profile.avatar:
+            return _media_url(request, profile.avatar)
+        return None
 
     def get_time_ago(self, obj):
         from django.utils import timezone

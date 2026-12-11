@@ -52,6 +52,13 @@ urlpatterns = [
     path("comment-edit/", CommentEdit.as_view(), name="CommentEdit"),
     path("comment-delete/<int:comment_id>/", CommentDelete.as_view(), name="CommentDelete"),
     path("settings/", UserSettings.as_view(), name="UserSettings"),
+    # Stories
+    path("stories/", StoryFeed.as_view(), name="StoryFeed"),
+    path("stories/upload/", StoryUpload.as_view(), name="StoryUpload"),
+    path("stories/seen/", StoryMarkSeen.as_view(), name="StoryMarkSeen"),
+    path("stories/viewers/", StoryViewers.as_view(), name="StoryViewers"),
+    path("stories/<int:story_id>/", StoryDelete.as_view(), name="StoryDelete"),
+
     # Snips
     path("snip/upload/", UploadSnip.as_view(), name="UploadSnip"),
     path("snip/feed/", SnipFeed.as_view(), name="SnipFeed"),

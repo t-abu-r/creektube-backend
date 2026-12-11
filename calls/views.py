@@ -1,17 +1,23 @@
 from datetime import timedelta
 
 from django.conf import settings
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
+from rest_framework.throttling import ScopedRateThrottle
 from django.contrib.auth import get_user_model
 
 User = get_user_model()
 
 
+class CallTokenThrottle(ScopedRateThrottle):
+    scope = "call"
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([CallTokenThrottle])
 def create_call_token(request):
     """
     Mint a short-lived LiveKit access token for a 1:1 call.
@@ -49,6 +55,17 @@ def create_call_token(request):
             status=status.HTTP_404_NOT_FOUND,
         )
 
+    # Only connected friends (mutual Creeks) may start a call. Without this an
+    # authenticated user could mint a token for any account id and join a room
+    # they were never invited to.
+    from directchat.views import _connected_users_ids
+
+    if callee_id not in _connected_users_ids(request.user):
+        return Response(
+            {"error": "You can only call people you are connected with"},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
     if not getattr(settings, "LIVEKIT_WS_URL", ""):
         return Response(
             {"error": "LiveKit websocket URL is not configured."},
@@ -68,7 +85,7 @@ def create_call_token(request):
             )
             .with_identity(str(request.user.id))
             .with_name(request.user.username)
-            .with_ttl(timedelta(hours=1))
+            .with_ttl(timedelta(minutes=15))
             .with_grants(
                 api.VideoGrants(
                     room_join=True,

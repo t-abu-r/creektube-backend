@@ -18,6 +18,7 @@ import time
 
 import requests
 
+from django.db.models import Count
 from django.utils import timezone
 
 from .content import classify_content_type, SNIP, VIDEO
@@ -400,7 +401,7 @@ def youtube_search_results(query, max_results=FEED_MAX_RESULTS_PER_QUERY, extra_
     return items
 
 
-def youtube_search_videos(query, limit=10):
+def youtube_search_videos(query, limit=10, user=None):
     """Search YouTube videos and return feed-ready dicts (with stats+durations).
 
     Used by the search endpoint so YouTube results render exactly like native
@@ -424,7 +425,7 @@ def youtube_search_videos(query, limit=10):
             item["view_count"] = counts.get(item["id"], 0)
             item["duration"] = durations.get(item["id"], 0)
             item["content_type"] = classify_content_type(item["duration"])
-        _attach_youtube_enrichment(items)
+        _attach_youtube_enrichment(items, user=user)
     return items
 
 
@@ -617,7 +618,9 @@ def _attach_creek_like_state(items, user):
         return items
     rows = {
         v.youtube_video_id: v
-        for v in Video.objects.filter(source_type="YOUTUBE", youtube_video_id__in=ids)
+        for v in Video.objects.filter(
+            source_type="YOUTUBE", youtube_video_id__in=ids
+        ).annotate(_like_total=Count("likes", distinct=True))
     }
     liked_ids = set()
     if user is not None and user.is_authenticated:
@@ -628,7 +631,7 @@ def _attach_creek_like_state(items, user):
     for item in items:
         vid = item.get("id")
         row = rows.get(vid)
-        item["creek_like_count"] = row.likes.count() if row else 0
+        item["creek_like_count"] = getattr(row, "_like_total", 0) if row else 0
         item["is_liked"] = vid in liked_ids
     return items
 
@@ -805,17 +808,29 @@ def youtube_system_user():
     """
     from django.contrib.auth.models import User
 
-    user, _ = User.objects.get_or_create(
+    from accounts.models import Profile
+
+    from .models import MediaProfile
+
+    user, created = User.objects.get_or_create(
         username=YOUTUBE_SYSTEM_USERNAME,
-        defaults={"is_active": True},
+        defaults={"is_active": True, "email": "youtube-system@kreektube.invalid"},
     )
+    if created or not user.is_active or user.has_usable_password():
+        # This account is an internal owner for materialized YouTube rows and
+        # must never be a login target: deactivate password auth for it.
+        user.is_active = True
+        user.set_unusable_password()
+        user.save(update_fields=["is_active", "password"])
+    Profile.objects.get_or_create(user=user)
+    MediaProfile.objects.get_or_create(user=user)
     return user
 
 
 YOUTUBE_SYSTEM_USERNAME = "youtube_system"
 
 
-def get_youtube_video_details(video_id):
+def get_youtube_video_details(video_id, user=None):
     """Fetch one video's snippet + statistics + contentDetails.
 
     Returns a feed-ready dict (including ``duration`` and ``content_type``)
@@ -827,7 +842,11 @@ def get_youtube_video_details(video_id):
     cache_key = ("video", video_id)
     cached = _cache_get(cache_key)
     if cached is not None:
-        return cached
+        # Cached rows are shared across users, so user-specific like state is
+        # applied to a copy instead of being stored in the cache.
+        item = dict(cached)
+        _attach_creek_like_state([item], user)
+        return item
     data = _youtube_request("videos", {"part": "snippet,statistics,contentDetails", "id": video_id})
     items = (data or {}).get("items") or []
     if not items:
@@ -861,19 +880,19 @@ def get_youtube_video_details(video_id):
         shaped["category"] = category["slug"]
         shaped["category_name"] = category["name"]
         shaped["like_count"] = like_count
-        _attach_youtube_enrichment([shaped])
-        _cache_set(cache_key, shaped)
+        _attach_youtube_enrichment([shaped], user=user)
+        _cache_set(cache_key, dict(shaped))
     return shaped
 
 
-def youtube_related_videos(video_id, limit=12):
+def youtube_related_videos(video_id, limit=12, user=None):
     """Suggest related YouTube videos for a YouTube watch page.
 
     Uses the video's own title as the search query, so results are topical.
     """
     if not validate_youtube_id(video_id) or not _api_key():
         return []
-    details = get_youtube_video_details(video_id) or {}
+    details = get_youtube_video_details(video_id, user=user) or {}
     title = details.get("title", "")
     if not title:
         return []
@@ -887,7 +906,7 @@ def youtube_related_videos(video_id, limit=12):
         related.append(item)
         if len(related) >= limit:
             break
-    _attach_youtube_enrichment(related)
+    _attach_youtube_enrichment(related, user=user)
     return related
 
 

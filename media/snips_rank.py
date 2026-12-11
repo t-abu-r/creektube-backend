@@ -354,14 +354,16 @@ def build_cowatch_map(user, recent_snip_ids, candidate_ids, max_co_watchers=150)
         return {}
     recent_set = set(recent_snip_ids)
 
-    co_watcher_ids = set(
+    co_watcher_ids = list(
         WatchEvent.objects.filter(
             snip_id__in=recent_snip_ids, user__isnull=False
-        ).values_list("user_id", flat=True)
-    ) - {None}
+        )
+        .order_by("user_id")
+        .values_list("user_id", flat=True)
+        .distinct()[:max_co_watchers]
+    )
     if not co_watcher_ids:
         return {}
-    co_watcher_ids = list(co_watcher_ids)[:max_co_watchers]
 
     other_watches = (
         WatchEvent.objects.filter(user_id__in=co_watcher_ids)
@@ -671,16 +673,24 @@ def build_recommended(user, ctx, limit=40, exclude_ids=None):
     # Exploration slots: at every Nth position, prefer something the user
     # hasn't heavily signaled so the feed doesn't go stale.
     result = []
+    used_ids = set()
+    slot_mod = EXPLORATION_START % EXPLORATION_SLOT_EVERY
     for idx, entry in enumerate(ranked):
-        if idx >= 1 and idx % EXPLORATION_SLOT_EVERY == EXPLORATION_START % EXPLORATION_SLOT_EVERY:
-            candidates_pool = [e for e in ranked if e not in result]
+        if id(entry) in used_ids:
+            continue
+        if idx >= 1 and idx % EXPLORATION_SLOT_EVERY == slot_mod:
+            # Pick from the still-unused tail without an O(n^2) membership
+            # scan over ``result``.
+            candidates_pool = [e for e in ranked if id(e) not in used_ids]
             if candidates_pool:
                 explorer = max(
                     candidates_pool,
                     key=lambda e: (e[3].view_count, e[1]),
                 )
+                used_ids.add(id(explorer))
                 result.append(explorer)
                 continue
+        used_ids.add(id(entry))
         result.append(entry)
 
     recommendations = [
@@ -711,7 +721,10 @@ def build_trending(user, limit=40, exclude_ids=None):
     qs = (
         base_candidates(exclude_ids=exclude_ids)
         .prefetch_related("tags")
-        .order_by("-timestamp")[:CANDIDATE_LIMIT]
+        # Trending must consider the most *popular* clips in the window, not
+        # merely the newest 300 (which made the momentum formula mostly a
+        # recency sort). Order by views to seed a momentum-eligible pool.
+        .order_by("-view_count")[:CANDIDATE_LIMIT]
     )
     scored = list(_candidate_metrics(qs, "trending"))
     if not scored:

@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import (Video, Comment, MediaProfile, CategoryVideo, Snip, ModActionLog,
+from .models import (Video, Comment, MediaProfile, CategoryVideo, Snip, ModActionLog, Story, StoryView,
                      SnipDislike, SnipSave, SnipFeedback, Creek)
 
 class VideoAdmin(admin.ModelAdmin):
@@ -54,3 +54,16 @@ admin.site.register(Creek)
 admin.site.register(SnipDislike, SnipDislikeAdmin)
 admin.site.register(SnipSave, SnipSaveAdmin)
 admin.site.register(SnipFeedback, SnipFeedbackAdmin)
+
+
+class StoryAdmin(admin.ModelAdmin):
+    list_display = ['id', 'author', 'media_type', 'created_at', 'expires_at']
+    list_filter = ['media_type', 'created_at']
+    search_fields = ['author__username', 'caption']
+
+class StoryViewAdmin(admin.ModelAdmin):
+    list_display = ['story', 'viewer', 'viewed_at']
+    search_fields = ['viewer__username', 'story__author__username']
+
+admin.site.register(Story, StoryAdmin)
+admin.site.register(StoryView, StoryViewAdmin)

@@ -214,6 +214,11 @@ class SendMessageView(APIView):
                 {"error": "You cannot message yourself"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if len(text) > 5000:
+            return Response(
+                {"error": "Message is too long (max 5000 characters)"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         recipient = User.objects.filter(
             pk=user_id, is_active=True,
         ).exclude(username="youtube_system").first()
@@ -304,11 +309,20 @@ class ChatHistoryView(APIView):
     def get(self, request, user2_pk):
         try:
             user1 = request.user
-            user2 = User.objects.get(pk=user2_pk)
+            user2 = User.objects.get(pk=user2_pk, is_active=True)
         except User.DoesNotExist:
             return Response(
                 {"error": "User not found"},
                 status=status.HTTP_404_NOT_FOUND
+            )
+
+        # Authorisation: only mutual connections may read (and mark read) a DM
+        # thread. Without this any authenticated user could enumerate user IDs
+        # and read other people's private messages.
+        if user2.pk == user1.pk or user2.pk not in _connected_users_ids(user1):
+            return Response(
+                {"error": "You are not connected with this user"},
+                status=status.HTTP_403_FORBIDDEN,
             )
 
         # Setup sender and receiver models (create if missing)
@@ -353,6 +367,36 @@ class ChatHistoryView(APIView):
             },
             "messages": messages
         })
+
+
+class MarkChatReadView(APIView):
+    """Mark every message from ``user2_pk`` as read for the current user."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, user2_pk):
+        try:
+            user2 = User.objects.get(pk=user2_pk, is_active=True)
+        except User.DoesNotExist:
+            return Response(
+                {"error": "User not found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if user2.pk == request.user.pk or user2.pk not in _connected_users_ids(request.user):
+            return Response(
+                {"error": "You are not connected with this user"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        user2_sender, _ = SenderModel.objects.get_or_create(user=user2)
+        user1_receiver, _ = ReceiverModel.objects.get_or_create(user=request.user)
+        ChatModel.objects.filter(
+            sender=user2_sender,
+            receiver=user1_receiver,
+            is_read=False,
+        ).update(is_read=True)
+        return Response({"status": "ok"})
 
 
 class GroupListView(APIView):

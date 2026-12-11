@@ -19,6 +19,7 @@ logger = logging.getLogger("directchat.consumer")
 class DirectChatConsumer(AsyncWebsocketConsumer):
     PING_INTERVAL = 25  # seconds between pings
     PONG_TIMEOUT = 10   # seconds to wait for pong before counting miss
+    MAX_MESSAGE_LENGTH = 5000
 
     async def connect(self):
         user1 = self.scope.get("user")
@@ -27,9 +28,15 @@ class DirectChatConsumer(AsyncWebsocketConsumer):
             return
 
         user2_pk = self.scope['url_route']['kwargs']['user2_pk']
-        user2 = await self.get_usermodel(pk=user2_pk)
+        user2 = await self.get_usermodel(pk=user2_pk, is_active=True)
         if not user2:
             await self.close(code=404)
+            return
+
+        # Only connected friends (mutual Creeks) may open a DM socket, otherwise
+        # any authenticated user could read/write another user's private chat.
+        if user2.pk == user1.pk or not await self.are_connected(user1, user2):
+            await self.close(code=403)
             return
 
         self.user1 = user1
@@ -120,7 +127,17 @@ class DirectChatConsumer(AsyncWebsocketConsumer):
             return
 
     async def receive(self, text_data):
-        data = json.loads(text_data)
+        try:
+            data = json.loads(text_data)
+        except (json.JSONDecodeError, TypeError):
+            logger.warning(
+                "Received invalid JSON from user=%s",
+                getattr(self, "user1_username", "?"),
+            )
+            return
+
+        if not isinstance(data, dict):
+            return
 
         if data.get("type") == "pong":
             self._pong_pending = False
@@ -140,7 +157,24 @@ class DirectChatConsumer(AsyncWebsocketConsumer):
             return
 
         message = data.get("message", "")
+        if not isinstance(message, str):
+            return
+        message = message.strip()
         if not message:
+            return
+        if len(message) > self.MAX_MESSAGE_LENGTH:
+            await self.send(text_data=json.dumps({
+                "type": "error",
+                "error": (
+                    f"Message is too long (max {self.MAX_MESSAGE_LENGTH} characters)."
+                ),
+            }))
+            return
+
+        # Double-check the friendship is still valid (it may have been removed
+        # since the socket connected).
+        if not await self.are_connected(self.user1, self.user2):
+            await self.close(code=403)
             return
 
         message_obj = {
@@ -260,6 +294,20 @@ class DirectChatConsumer(AsyncWebsocketConsumer):
             return User.objects.get(**kwargs)
         except User.DoesNotExist:
             return None
+
+    @database_sync_to_async
+    def are_connected(self, user_a, user_b):
+        """True when both users have Creeked each other (a mutual connection)."""
+        from media.models import Creek
+
+        a_to_b = Creek.objects.filter(
+            author=user_a, account__user_id=user_b.pk
+        ).exists()
+        if not a_to_b:
+            return False
+        return Creek.objects.filter(
+            author=user_b, account__user_id=user_a.pk
+        ).exists()
 
     @database_sync_to_async
     def get_or_create_sendermodel(self, **kwargs):

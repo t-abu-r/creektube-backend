@@ -13,6 +13,7 @@ score(video) = w_interest   * interest_affinity(video, user)
 """
 import math
 from collections import defaultdict
+from datetime import timedelta
 
 from django.utils import timezone
 
@@ -156,19 +157,17 @@ def build_cowatch_map(user_recent_video_ids, all_video_ids):
     recent_user_set = set(user_recent_video_ids)
 
     # Get watch events for videos the user watched, to find co-watchers
-    co_watcher_events = (
+    co_watcher_ids = list(
         WatchEvent.objects.filter(
             video_id__in=user_recent_video_ids,
             user__isnull=False,
         )
-        .values_list('user_id', flat=True)
+        .order_by("user_id")
+        .values_list("user_id", flat=True)
+        .distinct()[:200]
     )
-    co_watcher_ids = set(co_watcher_events) - {None}
     if not co_watcher_ids:
         return {}
-
-    # Cap co-watchers to prevent huge queries
-    co_watcher_ids = list(co_watcher_ids)[:200]
 
     # Find what else those co-watchers watched
     other_watches = (
@@ -194,7 +193,7 @@ def build_cowatch_map(user_recent_video_ids, all_video_ids):
         WatchEvent.objects.filter(
             user_id__in=co_watcher_ids,
             video_id__in=[int(v) for v in cowatch_scores.keys()],
-            timestamp__gte=timezone.now() - timezone.timedelta(days=7),
+            timestamp__gte=timezone.now() - timedelta(days=7),
         )
         .values('video_id')
         .annotate(recent_count=QCount('id'))

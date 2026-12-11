@@ -12,7 +12,7 @@ from accounts.serializers import ProfileSerializer
 from .models import (Video, Comment, CommentLike, CategoryVideo, MediaProfile, Like,
                      DisPike, Creek, WatchEvent, UploadRateLimit, Notification, Snip, SnipLike,
                      SnipDislike, SnipSave, SnipFeedback,
-                     ModActionLog, UserTitle, YouTubeChannelFollow, Tag)
+                     ModActionLog, UserTitle, YouTubeChannelFollow, Tag, Story, StoryView)
 from . import snips_rank
 from django.db.models import Count, Q, Sum, Avg, F, Max
 from django.db import IntegrityError
@@ -36,6 +36,22 @@ from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from datetime import timedelta
+
+
+def _avatar_url_for_user(user):
+    """Safely resolve a user's avatar URL (``None`` when absent or broken).
+
+    Uses the prefetched ``profile`` relation when available so serialising a
+    list of authors doesn't fire one query per row.
+    """
+    profile = getattr(user, "profile", None)
+    avatar = getattr(profile, "avatar", None)
+    if not avatar:
+        return None
+    try:
+        return avatar.url
+    except ValueError:
+        return None
 
 
 # ---------------------------
@@ -403,7 +419,7 @@ def resolve_video_by_id(video_id, queryset):
     return video
 
 
-def related_youtube_for(native_video, limit=6):
+def related_youtube_for(native_video, limit=6, user=None):
     """Live YouTube videos related to a native Kreektube video.
 
     Queries by the video's hashtags first (strongest signal), then its
@@ -435,7 +451,7 @@ def related_youtube_for(native_video, limit=6):
         if len(items) >= limit:
             break
     if items:
-        _attach_youtube_enrichment(items)
+        _attach_youtube_enrichment(items, user=user)
     return items[:limit]
 
 
@@ -611,7 +627,7 @@ class LoginGetVideo(APIView):
         feed = request.query_params.get('feed', '').strip().lower()
 
         if category_param in ['shortform-videos', 'snips']:
-            snips = Snip.objects.filter(is_approved=True, visibility="public", author__is_active=True).select_related('author')
+            snips = Snip.objects.filter(is_approved=True, visibility="public", author__is_active=True).select_related('author', 'author__profile')
             if feed == 'following':
                 creeked_ids = set(
                     Creek.objects.filter(author=request.user)
@@ -635,7 +651,7 @@ class LoginGetVideo(APIView):
                     "is_approved": s.is_approved,
                     "author": s.author.username,
                     "author_id": getattr(getattr(s.author, "mediaprofile", None), "id", s.author.id),
-                    "author_avatar": Profile.objects.filter(user=s.author).first().avatar.url if Profile.objects.filter(user=s.author).exists() else None,
+                    "author_avatar": _avatar_url_for_user(s.author),
                     "category": "shortform-videos",
                     "category_name": "Shortform Videos",
                     "view_count": s.view_count,
@@ -772,7 +788,7 @@ class GuestGetVideo(APIView):
             )
             if not video and validate_youtube_id(video_id):
                 # A live YouTube ID that isn't stored as a Kreektube row.
-                yt_item = get_youtube_video_details(video_id)
+                yt_item = get_youtube_video_details(video_id, user=request.user)
                 if yt_item:
                     return Response(yt_item, status=200)
             if not video:
@@ -784,7 +800,7 @@ class GuestGetVideo(APIView):
         sort = request.query_params.get('sort', '').strip().lower()
 
         if category_param in ['shortform-videos', 'snips']:
-            snips = Snip.objects.filter(is_approved=True, visibility="public", author__is_active=True).select_related('author')
+            snips = Snip.objects.filter(is_approved=True, visibility="public", author__is_active=True).select_related('author', 'author__profile')
             if sort == 'views':
                 native_items = list(snips.order_by('-view_count'))
             else:
@@ -801,7 +817,7 @@ class GuestGetVideo(APIView):
                     "is_approved": s.is_approved,
                     "author": s.author.username,
                     "author_id": getattr(getattr(s.author, "mediaprofile", None), "id", s.author.id),
-                    "author_avatar": Profile.objects.filter(user=s.author).first().avatar.url if Profile.objects.filter(user=s.author).exists() else None,
+                    "author_avatar": _avatar_url_for_user(s.author),
                     "category": "shortform-videos",
                     "category_name": "Shortform Videos",
                     "view_count": s.view_count,
@@ -957,12 +973,19 @@ class Studio(APIView):
         description = request.data.get("description")
         visibility = request.data.get("visibility")
 
+        if title is not None:
+            title = str(title).strip()
+            if not title:
+                return Response({"detail": "Title cannot be empty"}, status=400)
+            if len(title) > 100:
+                return Response({"detail": "Title must be 100 characters or fewer"}, status=400)
+
         if item_type == "snip":
             snip = get_object_or_404(Snip, id=item_id, author=request.user)
-            if title:
+            if title is not None:
                 snip.title = title
             if description is not None:
-                snip.description = description
+                snip.description = str(description)[:5000]
             if visibility in ("public", "unlisted", "private"):
                 snip.visibility = visibility
             snip.save()
@@ -973,16 +996,28 @@ class Studio(APIView):
         video_url = request.data.get("video_url")
         category = request.data.get("category")
 
-        if title:
+        for label, value in (("thumbnail_url", thumbnail_url), ("video_url", video_url)):
+            if value:
+                value = str(value)
+                if not (value.startswith("http://") or value.startswith("https://") or value.startswith("/")):
+                    return Response(
+                        {"detail": f"Invalid {label}: only http(s) URLs are allowed"},
+                        status=400,
+                    )
+
+        if title is not None:
             video.title = title
-        if description:
-            video.description = description
+        if description is not None:
+            video.description = str(description)
         if thumbnail_url:
-            video.thumbnail = thumbnail_url
+            video.thumbnail = str(thumbnail_url)
         if video_url:
-            video.video = video_url
+            video.video = str(video_url)
             video.is_approved = False
         if category:
+            category = str(category).strip().lower()
+            if not re.match(r'^[a-z0-9-]{1,60}$', category):
+                return Response({"detail": "Invalid category slug"}, status=400)
             category_obj, _ = CategoryVideo.objects.get_or_create(
                 slug=category,
                 defaults={"name": category.replace("-", " ").title()},
@@ -1047,7 +1082,7 @@ class LoginWatchVideo(APIView):
             # native rows so the related sidebar is never empty.
             related_data = mixed_related_videos(
                 related_native_for(video, limit=6),
-                related_youtube_for(video, limit=6),
+                related_youtube_for(video, limit=6, user=request.user),
                 request,
             )
         else:
@@ -1173,7 +1208,7 @@ class GuestWatchVideo(APIView):
         if video.source_type == "YOUTUBE":
             related_data = mixed_related_videos(
                 related_native_for(video, limit=6),
-                related_youtube_for(video, limit=6),
+                related_youtube_for(video, limit=6, user=request.user),
                 request,
             )
         else:
@@ -1294,11 +1329,11 @@ class SearchVideo(APIView):
         youtube_videos = []
         youtube_channels = []
         if validate_youtube_id(title):
-            yt_item = get_youtube_video_details(title)
+            yt_item = get_youtube_video_details(title, user=request.user)
             if yt_item:
                 youtube_videos.append(yt_item)
         else:
-            youtube_videos = youtube_search_videos(title, limit=10)
+            youtube_videos = youtube_search_videos(title, limit=10, user=request.user)
         youtube_channels = youtube_search_channels(title, limit=10)
 
         return Response({
@@ -1366,7 +1401,7 @@ class InterestTag(APIView):
             "tag": cleaned,
             "videos": VideoSerializer(videos, many=True, context={"request": request}).data,
             "snips": SnipSerializer(snips, many=True, context={"request": request}).data,
-            "youtube_videos": youtube_search_videos(cleaned, limit=20),
+            "youtube_videos": youtube_search_videos(cleaned, limit=20, user=request.user),
         }, status=200)
 
 
@@ -1415,22 +1450,34 @@ class ModPanel(APIView):
         video_id = request.data.get("id")
         if not video_id:
             return Response({"detail": "Video ID not provided"}, status=status.HTTP_400_BAD_REQUEST)
+        item_type = request.data.get("type")
+        if item_type == "snip":
+            item = Snip.objects.filter(id=video_id).first()
+            if item is None:
+                return Response({"detail": "Snip not found"}, status=status.HTTP_404_NOT_FOUND)
+            item.is_approved = not item.is_approved
+            item.save(update_fields=["is_approved"])
+            return Response(
+                SnipSerializer(item, context={'request': request}).data,
+                status=status.HTTP_200_OK,
+            )
+
         try:
             video = Video.objects.get(id=video_id)
-            video.is_approved = not video.is_approved
-            video.save()
-        except:
-            snips = Snip.objects.filter(id=video_id)
-            if snips.exists():
-                video = snips.first()
-                video.is_approved = not video.is_approved
-                video.save()
-                snip_serializer = SnipSerializer(video, context={'request': request})
-                return Response(snip_serializer.data, status=status.HTTP_200_OK)
-            else:
+        except Video.DoesNotExist:
+            # Backwards-compatible fallback for clients that don't send ``type``.
+            item = Snip.objects.filter(id=video_id).first()
+            if item is None:
                 return Response({"detail": "Video not found"}, status=status.HTTP_404_NOT_FOUND)
-        # video = get_object_or_404(Video, id=video_id)
-        
+            item.is_approved = not item.is_approved
+            item.save(update_fields=["is_approved"])
+            return Response(
+                SnipSerializer(item, context={'request': request}).data,
+                status=status.HTTP_200_OK,
+            )
+
+        video.is_approved = not video.is_approved
+        video.save(update_fields=["is_approved"])
         serializer = VideoSerializer(video, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -1506,20 +1553,28 @@ class SetAccountActive(APIView):
             reason = (request.data.get("reason") or "").strip()
             if not reason:
                 return Response({"error": "A reason is required when deactivating an account"}, status=400)
+        else:
+            reason = (request.data.get("reason") or "").strip()
 
         user.is_active = bool(active)
         user.save(update_fields=["is_active"])
 
         if not user.is_active:
-            # Immediately invalidate all outstanding refresh tokens
-            from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
-            OutstandingToken.objects.filter(user=user).delete()
+            # Blacklist (don't delete) outstanding refresh tokens so already
+            # issued tokens stop working immediately. Deleting the rows would
+            # leave the tokens valid until they expire.
+            from rest_framework_simplejwt.token_blacklist.models import (
+                OutstandingToken,
+                BlacklistedToken,
+            )
+            for token in OutstandingToken.objects.filter(user=user):
+                BlacklistedToken.objects.get_or_create(token=token)
 
         ModActionLog.objects.create(
             target=user,
             moderator=request.user,
             action="deactivate" if not user.is_active else "reactivate",
-            reason=reason if not user.is_active else (request.data.get("reason") or "").strip(),
+            reason=reason,
         )
 
         return Response({
@@ -2179,8 +2234,21 @@ class Account(APIView):
         if not user.is_active:
             return Response({"error": "Profile not found"}, status=404)
 
-        videos = Video.objects.filter(author=user, is_approved=True, author__is_active=True)
-        snips = Snip.objects.filter(author=user, is_approved=True, author__is_active=True)
+        is_owner = request.user.is_authenticated and request.user == user
+        # Public channel pages must never expose private/unlisted uploads.
+        visibility_filter = {} if is_owner else {"visibility": "public"}
+        videos = Video.objects.filter(
+            author=user,
+            is_approved=True,
+            author__is_active=True,
+            **visibility_filter,
+        )
+        snips = Snip.objects.filter(
+            author=user,
+            is_approved=True,
+            author__is_active=True,
+            **visibility_filter,
+        )
         creek_count = Creek.objects.filter(account=profile_media).count()
 
         is_creeked = False
@@ -2202,9 +2270,19 @@ class Account(APIView):
         # Featured video (most viewed public video)
         featured = videos.filter(visibility="public").order_by('-view_count').first()
 
+        now = timezone.now()
+        stories_qs = Story.objects.filter(author=user, expires_at__gt=now).order_by("created_at")
+        seen_story_ids = set()
+        if request.user.is_authenticated:
+            seen_story_ids = set(StoryView.objects.filter(viewer=request.user, story__in=stories_qs).values_list("story_id", flat=True))
+        stories_payload = StorySerializer(stories_qs, many=True, context={"request": request, "seen_story_ids": seen_story_ids}).data
+        has_unseen_story = any(not s.get("is_seen") for s in stories_payload)
+
         return Response({
             "profile": profile_data,
             "account": MediaProfileSerializer(profile_media, context={"request": request}).data,
+            "stories": stories_payload,
+            "has_unseen_story": has_unseen_story,
             "stats": {
                 "videos": videos.count(),
                 "snips": snips.count(),
@@ -2683,6 +2761,176 @@ class SnipFeed(APIView):
         }, status=200)
 
 
+
+class StoryFeed(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        now = timezone.now()
+        stories = (
+            Story.objects.filter(expires_at__gt=now, author__is_active=True)
+            .select_related("author", "author__profile", "author__mediaprofile")
+            .order_by("author_id", "created_at")
+        )
+        author_id = request.query_params.get("author_id")
+        if author_id:
+            stories = stories.filter(author__mediaprofile__id=author_id)
+        username = request.query_params.get("username")
+        if username:
+            stories = stories.filter(author__username=username)
+        seen_ids = set()
+        if request.user.is_authenticated:
+            seen_ids = set(
+                StoryView.objects.filter(viewer=request.user, story__in=stories).values_list("story_id", flat=True)
+            )
+
+        groups = {}
+        for story in stories:
+            key = story.author_id
+            g = groups.get(key)
+            if g is None:
+                profile = getattr(story.author, "profile", None)
+                avatar = profile.avatar.url if (profile and profile.avatar) else None
+                if avatar and request and not str(avatar).startswith(("http://", "https://")):
+                    avatar = request.build_absolute_uri(avatar)
+                media_profile = getattr(story.author, "mediaprofile", None)
+                g = {
+                    "author": story.author.username,
+                    "author_id": media_profile.id if media_profile else story.author_id,
+                    "author_user_id": story.author_id,
+                    "author_avatar": avatar,
+                    "has_unseen": False,
+                    "latest_at": story.created_at,
+                    "stories": [],
+                }
+                groups[key] = g
+            g["stories"].append(story)
+            g["latest_at"] = story.created_at
+            if story.id not in seen_ids:
+                g["has_unseen"] = True
+
+        ordered = sorted(groups.values(), key=lambda x: (not x["has_unseen"], -x["latest_at"].timestamp()))
+        payload = []
+        for g in ordered:
+            payload.append({
+                "author": g["author"],
+                "author_id": g["author_id"],
+                "author_avatar": g["author_avatar"],
+                "has_unseen": g["has_unseen"],
+                "latest_at": g["latest_at"],
+                "stories": StorySerializer(g["stories"], many=True, context={"request": request, "seen_story_ids": seen_ids}).data,
+            })
+        return Response({"results": payload, "count": len(payload)})
+
+
+class StoryUpload(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not check_upload_rate_limit(request.user):
+            return Response({"message": "Upload rate limit reached. Please wait before uploading again."}, status=429)
+
+        media_url = (request.data.get("media_url") or "").strip()
+        media_public_id = (request.data.get("media_public_id") or "").strip()
+        thumbnail_url = (request.data.get("thumbnail_url") or "").strip()
+        thumbnail_public_id = (request.data.get("thumbnail_public_id") or "").strip()
+        media_type = (request.data.get("media_type") or "image").strip().lower()
+        caption = (request.data.get("caption") or "").strip()[:300]
+
+        media_file = request.FILES.get("media") or request.FILES.get("file")
+        if not media_url and media_file:
+            from django.core.files.storage import default_storage
+            filename = default_storage.save(
+                f"stories/{request.user.id}_{int(timezone.now().timestamp())}_{media_file.name}",
+                media_file,
+            )
+            media_url = default_storage.url(filename)
+            if not media_type:
+                ct = (getattr(media_file, "content_type", "") or "").lower()
+                media_type = "video" if ct.startswith("video/") else "image"
+
+        if not media_url:
+            return Response({"error": "Media is required"}, status=400)
+        if media_type not in ("image", "video"):
+            media_type = "image"
+
+        duration_seconds = 5
+        if media_type == "video":
+            raw = request.data.get("duration_seconds")
+            try:
+                duration_seconds = max(1, min(int(float(raw)), 60)) if raw not in (None, "") else 15
+            except (TypeError, ValueError):
+                duration_seconds = 15
+        else:
+            duration_seconds = 5
+
+        story = Story.objects.create(
+            author=request.user,
+            media=media_url,
+            media_type=media_type,
+            thumbnail=thumbnail_url,
+            caption=caption,
+            duration_seconds=duration_seconds,
+            expires_at=timezone.now() + timedelta(hours=30),
+            media_public_id=media_public_id,
+            thumbnail_public_id=thumbnail_public_id,
+        )
+        record_upload(request.user)
+        return Response(StorySerializer(story, context={"request": request}).data, status=201)
+
+
+class StoryMarkSeen(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        story_id = request.data.get("story_id") or request.data.get("id")
+        if not story_id:
+            return Response({"error": "story_id is required"}, status=400)
+        story = Story.objects.filter(id=story_id, expires_at__gt=timezone.now()).first()
+        if not story:
+            return Response({"error": "Story not found"}, status=404)
+        StoryView.objects.get_or_create(story=story, viewer=request.user)
+        return Response({"ok": True})
+
+
+class StoryViewers(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        story_id = request.query_params.get("story_id") or request.query_params.get("id")
+        if not story_id:
+            return Response({"error": "story_id is required"}, status=400)
+        story = Story.objects.filter(id=story_id, author=request.user).first()
+        if not story:
+            return Response({"error": "Story not found"}, status=404)
+        qs = story.views.select_related("viewer", "viewer__profile").order_by("-viewed_at")
+        viewers = []
+        for v in qs:
+            profile = getattr(v.viewer, "profile", None)
+            avatar = profile.avatar.url if (profile and profile.avatar) else None
+            if avatar and not str(avatar).startswith(("http://", "https://")):
+                avatar = request.build_absolute_uri(avatar)
+            media_profile = getattr(v.viewer, "mediaprofile", None)
+            viewers.append({
+                "id": media_profile.id if media_profile else v.viewer_id,
+                "username": v.viewer.username,
+                "avatar": avatar,
+                "viewed_at": v.viewed_at,
+            })
+        return Response({"count": len(viewers), "results": viewers})
+
+
+class StoryDelete(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request, story_id):
+        story = Story.objects.filter(id=story_id, author=request.user).first()
+        if not story:
+            return Response({"error": "Story not found"}, status=404)
+        story.delete()
+        return Response({"ok": True}, status=200)
+
+
 class WatchSnip(APIView):
     permission_classes = [AllowAny]
 
@@ -2728,6 +2976,8 @@ class WatchSnip(APIView):
         except Snip.DoesNotExist:
             return Response({"detail": "Snip not found"}, status=404)
 
+        if not snip.is_approved and snip.author != request.user:
+            return Response({"detail": "Snip not found"}, status=404)
         if snip.visibility == "private" and snip.author != request.user:
             return Response({"detail": "Snip not found"}, status=404)
 

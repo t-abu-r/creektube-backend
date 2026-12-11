@@ -12,6 +12,7 @@ urlpatterns = [
     path("getuser/", CheckUserInfo.as_view(), name="check-user-info"),
     path("update-profile/", UpdateProfileView.as_view(), name="update-profile"),
     path("verify-email/<str:uidb64>/<str:token>/", VerifyEmailView.as_view(), name="verify-email"),
+    path("verify-email/", VerifyEmailView.as_view(), name="verify-email-query"),
 
     # Password reset (legacy link-based)
     path("reset-password/", ResetPasswordView.as_view(), name="reset-password"),

@@ -146,6 +146,21 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "accounts.authentication.CookieJWTAuthentication",
     ),
+    # Throttling is a safety net against credential stuffing, OTP brute-force,
+    # and accidental request loops. Sensitive auth views additionally set a
+    # stricter ``throttle_scope`` (see accounts/views.py).
+    "DEFAULT_THROTTLE_CLASSES": (
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+        "rest_framework.throttling.ScopedRateThrottle",
+    ),
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": os.environ.get("THROTTLE_ANON", "60/min"),
+        "user": os.environ.get("THROTTLE_USER", "600/min"),
+        "auth": os.environ.get("THROTTLE_AUTH", "20/min"),
+        "otp": os.environ.get("THROTTLE_OTP", "10/min"),
+        "call": os.environ.get("THROTTLE_CALL", "10/min"),
+    },
 }
 
 # Email settings
@@ -205,7 +220,8 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = _int_env("DATA_UPLOAD_MAX_MEMORY_SIZE", 524288000)
 FILE_UPLOAD_MAX_MEMORY_SIZE = _int_env("FILE_UPLOAD_MAX_MEMORY_SIZE", 524288000)
 WHITENOISE_USE_FINDERS = True
 
-# Secrets
+# Secrets. The insecure fallback is only tolerated while DEBUG is on; the
+# production settings module refuses to boot with it (see prod.py).
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-fallback-key-change-in-production')
 
 # Frontend URL for email links

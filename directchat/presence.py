@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import uuid
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
@@ -15,22 +16,33 @@ REFRESH_EVERY = 15  # seconds between TTL refreshes (half of TTL)
 PING_INTERVAL = 25
 PONG_TIMEOUT = 10
 
+_REDIS_CLIENT = None
+
 
 def _redis():
-    """Return the channel layer's underlying Redis connection, or None."""
+    """Return an async Redis client for presence TTLs, or None.
+
+    ``channels_redis`` keeps *host tuples* in ``layer.hosts`` — not connected
+    clients — so the previous implementation returned a plain host string and
+    every ``.set``/``.delete`` call raised ``AttributeError`` (silently
+    swallowed). Connect to ``REDIS_URL`` directly instead, and only when it is
+    a genuinely remote instance.
+    """
+    global _REDIS_CLIENT
+    if _REDIS_CLIENT is not None:
+        return _REDIS_CLIENT
+    url = (os.environ.get("REDIS_URL") or "").strip()
+    if not url or any(
+        marker in url for marker in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+    ):
+        return None
     try:
-        from channels_redis.core import RedisChannelLayer
-        cl = None
-        try:
-            from channels.layers import get_channel_layer
-            cl = get_channel_layer()
-        except Exception:
-            pass
-        if cl and isinstance(cl, RedisChannelLayer) and cl.hosts:
-            return cl.hosts[0][0] if cl.hosts[0] else None
+        import redis.asyncio as aioredis
+
+        _REDIS_CLIENT = aioredis.from_url(url, decode_responses=True)
+        return _REDIS_CLIENT
     except Exception:
-        pass
-    return None
+        return None
 
 
 class PresenceConsumer(AsyncWebsocketConsumer):
@@ -126,6 +138,7 @@ class PresenceConsumer(AsyncWebsocketConsumer):
                 status = await self.get_status(self.user)
                 await self._set_presence_redis(status)
                 self.followed_ids = await self.get_followed_user_ids(self.user)
+                await self.load_privacy()
         except asyncio.CancelledError:
             return
 
@@ -234,7 +247,7 @@ class PresenceConsumer(AsyncWebsocketConsumer):
                 "activity": None,
             }
 
-        mode, custom_online, custom_watching = await self.get_privacy(record.user)
+        mode, custom_online, custom_watching = self._privacy_from_record(record)
         activity = None
         if record.watching_title:
             activity = {
@@ -319,6 +332,24 @@ class PresenceConsumer(AsyncWebsocketConsumer):
             await self.get_privacy(self.user)
         )
 
+    def _privacy_from_record(self, record):
+        """Read privacy flags from the already-``select_related`` profile.
+
+        Avoids a ``Profile`` query per online user when building the presence
+        list (previously an N+1 on every connect).
+        """
+        from accounts.models import Profile
+
+        try:
+            profile = record.user.profile
+        except Profile.DoesNotExist:
+            return (Profile.PRESENCE_PUBLIC, True, False)
+        return (
+            profile.presence_mode,
+            profile.presence_show_online,
+            profile.presence_show_watching,
+        )
+
     @database_sync_to_async
     def get_privacy(self, user):
         from accounts.models import Profile
@@ -391,10 +422,17 @@ class PresenceConsumer(AsyncWebsocketConsumer):
             online_user.watching_url = ""
             online_user.share_watching = False
         else:
+            raw_url = str(activity.get("url") or "")[:512]
+            # Only allow http(s) or site-relative URLs. This value is rendered
+            # as a link client-side, so ``javascript:``/``data:`` URLs would be
+            # a stored-XSS vector.
+            safe_url = ""
+            if raw_url.startswith(("http://", "https://")) or raw_url.startswith("/"):
+                safe_url = raw_url
             online_user.watching_kind = str(activity.get("kind") or "")[:16]
             online_user.watching_id = str(activity.get("id") or "")[:64]
             online_user.watching_title = str(activity.get("title") or "")[:255]
-            online_user.watching_url = str(activity.get("url") or "")[:512]
+            online_user.watching_url = safe_url
             online_user.share_watching = bool(share)
         online_user.save(update_fields=[
             "watching_kind", "watching_id", "watching_title",

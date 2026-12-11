@@ -33,8 +33,13 @@ urlpatterns = [
 ]
 
 def serve_media(request, path):
-    file_path = os.path.join(settings.MEDIA_ROOT, path)
-    if not os.path.exists(file_path):
+    # Resolve the requested path and make sure it cannot escape MEDIA_ROOT
+    # (``..`` traversal) before opening the file.
+    media_root = os.path.realpath(settings.MEDIA_ROOT)
+    file_path = os.path.realpath(os.path.join(media_root, path))
+    if not (file_path == media_root or file_path.startswith(media_root + os.sep)):
+        raise Http404
+    if not os.path.isfile(file_path):
         raise Http404
 
     response = FileResponse(open(file_path, 'rb'))
