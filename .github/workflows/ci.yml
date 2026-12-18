@@ -2,25 +2,21 @@ name: Django CI
 
 on:
   push:
-    branches: [ main, test, feature/youtube-kreektube-hybrid-test ]
+    branches: [ main, test ]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Setting up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: 3.12
+          python-version: "3.12"
           cache: "pip"
-
-      - name: Install dependencies
-        run: pip install --upgrade -r requirements.txt
-
+      - run: pip install --upgrade -r requirements.txt
       - name: Run tests
         run: python manage.py test
         env:
@@ -29,44 +25,27 @@ jobs:
           DEBUG: "False"
           FRONTEND_URL: https://kreektube.vercel.app
           SECURE_SSL_REDIRECT: "False"
-          
-  # deploy to vercel
-  deploy-to-vercel:
+
+  deploy:
     needs: build
     runs-on: ubuntu-latest
-    env:
-      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-      VERCEL_PROJECT_ID: ${{ github.ref_name == 'main' && secrets.VERCEL_PROJECT_ID_PROD || secrets.VERCEL_PROJECT_ID_PREVIEW }}
-      PROD_FLAG: --prod
-      ENV_TARGET: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: pip install --upgrade -r requirements.txt
 
-      - name: Install Vercel CLI
-        run: npm install --global vercel@latest
-
-      - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/install.sh | sh
-
-      - name: Add uv to PATH
-        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Pull Vercel Environment Information
-        run: vercel pull --yes --environment=${{ env.ENV_TARGET }} --token=${{ secrets.VERCEL_TOKEN }}
-
-      - name: Install Dependencies
-        run: pip install --upgrade -r requirements.txt
-      - name: Load Environment Variables from .env File
+      - name: Run migrations
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.ref_name == 'main' && secrets.DATABASE_URL || secrets.DATABASE_URL_PREVIEW }}
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
           DEBUG: "False"
           DJANGO_SETTINGS_MODULE: burst.settings.prod
-        run: |
-          python manage.py migrate --noinput
+        run: python manage.py migrate --noinput
 
-      - name: Build Project Artifacts
-        run: vercel build ${{ env.PROD_FLAG }} --token=${{ secrets.VERCEL_TOKEN }}
-
-      - name: Deploy Prebuilt Commit to Vercel
-        run: vercel deploy --prebuilt ${{ env.PROD_FLAG }} --token=${{ secrets.VERCEL_TOKEN }}
+      - name: Trigger Vercel deploy hook
+        env:
+          HOOK_URL: ${{ github.ref_name == 'main' && secrets.VERCEL_DEPLOY_HOOK_PROD || secrets.VERCEL_DEPLOY_HOOK_PREVIEW }}
+        run: curl --fail --silent --show-error -X POST "$HOOK_URL"
