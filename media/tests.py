@@ -437,15 +437,9 @@ class FeedViewTests(TestCase):
         self.assertEqual(self.video.view_count, 1)
 
     def test_watch_snip_view_count_increments(self):
-        snip = Snip.objects.create(
-            author=self.user,
-            title="snip test",
-            description="desc",
-            video="https://example.com/video.mp4",
-        )
-
+        snip = make_snip(self.other, self.gaming, title="snip_test")
+        
         resp = self.client.get("/media/snip/watch/", {"id": snip.id})
-
         self.assertEqual(resp.status_code, 200)
         snip.refresh_from_db()
         self.assertEqual(snip.view_count, 1)
