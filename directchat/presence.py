@@ -236,6 +236,9 @@ class PresenceConsumer(AsyncWebsocketConsumer):
             )
             await self.send(text_data=json.dumps({"type": "presence", **payload}))
 
+
+            # yo watah the issue some where here
+
     async def build_presence_payload(
         self, record, is_self=False, is_follower=False
     ):

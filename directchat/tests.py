@@ -1,11 +1,12 @@
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase, mock
+from unittest import IsolatedAsyncioTestCase
 
 from directchat.presence import PresenceConsumer
 
 
 class PresencePrivacyPayloadTests(IsolatedAsyncioTestCase):
-    def _record(self, **overrides):
+    def _record(self, mode="public", show_online=True, show_watching=False,
+                **overrides):
         values = {
             "user_id": 7,
             "status": "online",
@@ -16,7 +17,17 @@ class PresencePrivacyPayloadTests(IsolatedAsyncioTestCase):
             "share_watching": False,
         }
         values.update(overrides)
-        values["user"] = SimpleNamespace(username="creek")
+        # build_presence_payload reads privacy from record.user.profile
+        # (see PresenceConsumer._privacy_from_record), so the settings have to
+        # live there rather than on a mocked get_privacy().
+        values["user"] = SimpleNamespace(
+            username="creek",
+            profile=SimpleNamespace(
+                presence_mode=mode,
+                presence_show_online=show_online,
+                presence_show_watching=show_watching,
+            ),
+        )
         return SimpleNamespace(**values)
 
     async def _payload(
@@ -29,11 +40,13 @@ class PresencePrivacyPayloadTests(IsolatedAsyncioTestCase):
         **record,
     ):
         consumer = PresenceConsumer()
-        consumer.get_privacy = mock.AsyncMock(
-            return_value=(mode, show_online, show_watching)
-        )
         return await consumer.build_presence_payload(
-            self._record(**record),
+            self._record(
+                mode=mode,
+                show_online=show_online,
+                show_watching=show_watching,
+                **record,
+            ),
             is_follower=is_follower,
             is_self=is_self,
         )
